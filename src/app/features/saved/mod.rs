@@ -25,7 +25,7 @@ use utoipa::OpenApi;
         presenters::SavedCountsContent,
     )),
     tags(
-        (name = "Saved", description = "Private bookmarks (org/person/country/corridor) with notes")
+        (name = "Saved", description = "Private bookmarks (org/person/country/corridor/link) with notes")
     )
 )]
 pub struct ApiDoc;

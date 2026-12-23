@@ -13,6 +13,8 @@ pub enum ReportTargetKind {
     Org,
     Person,
     Conversation,
+    /// A community link.
+    Link,
 }
 
 impl ReportTargetKind {
@@ -21,6 +23,7 @@ impl ReportTargetKind {
             ReportTargetKind::Org => "org",
             ReportTargetKind::Person => "person",
             ReportTargetKind::Conversation => "conversation",
+            ReportTargetKind::Link => "link",
         }
     }
 }
@@ -33,6 +36,7 @@ impl TryFrom<&str> for ReportTargetKind {
             "org" => Ok(ReportTargetKind::Org),
             "person" => Ok(ReportTargetKind::Person),
             "conversation" => Ok(ReportTargetKind::Conversation),
+            "link" => Ok(ReportTargetKind::Link),
             other => Err(AppError::UnprocessableEntity(
                 json!({ "error": format!("Unknown report target kind: {}", other) }),
             )),
@@ -47,7 +51,7 @@ pub struct Report {
     pub id: Uuid,
     /// User who filed the report; null if that account was deleted.
     pub reporter_id: Option<Uuid>,
-    /// What is reported: `org`, `person` or `conversation`.
+    /// What is reported: `org`, `person`, `conversation` or `link`.
     pub target_kind: String,
     /// ID of the reported item (no FK — polymorphic).
     pub target_id: Uuid,
@@ -90,6 +94,7 @@ mod tests {
             ReportTargetKind::Org,
             ReportTargetKind::Person,
             ReportTargetKind::Conversation,
+            ReportTargetKind::Link,
         ] {
             assert_eq!(ReportTargetKind::try_from(kind.as_str()).unwrap(), kind);
         }
@@ -101,6 +106,7 @@ mod tests {
         assert_eq!(ReportTargetKind::Org.as_str(), "org");
         assert_eq!(ReportTargetKind::Person.as_str(), "person");
         assert_eq!(ReportTargetKind::Conversation.as_str(), "conversation");
+        assert_eq!(ReportTargetKind::Link.as_str(), "link");
     }
 
     #[test]

@@ -4,15 +4,15 @@ use uuid::Uuid;
 
 #[derive(Deserialize, Serialize, Debug, ToSchema, IntoParams)]
 pub struct ModerationQueueQueryRequest {
-    /// "org" | "person"; both when omitted
+    /// "org" | "person" | "link"; all when omitted
     pub kind: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize, ToSchema)]
 pub struct ModerationDecisionRequest {
-    /// "org" | "person"
+    /// "org" | "person" | "link"
     pub kind: String,
-    /// ID of the pending organisation or person.
+    /// ID of the queued organisation, person or link.
     pub target_id: Uuid,
     /// Note to the author; REQUIRED for request-changes
     pub note: Option<String>,

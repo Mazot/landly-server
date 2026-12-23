@@ -2,6 +2,10 @@ use super::{db::DbPool, redis::RedisPool};
 use crate::app::features::common::{
     presenters::CommonPresenterImpl, repositories::CommonRepositoryImpl, usecases::CommonUsecase,
 };
+use crate::app::features::community_link::{
+    presenters::CommunityLinkPresenterImpl, repositories::CommunityLinkRepositoryImpl,
+    usecases::CommunityLinkUsecase,
+};
 use crate::app::features::corridor::{
     presenters::CorridorPresenterImpl, repositories::CorridorRepositoryImpl,
     usecases::CorridorUsecase,
@@ -41,6 +45,7 @@ use crate::utils::cache::{CacheService, NoOpCacheService, RedisCacheService, Typ
 use crate::utils::google_places::{GooglePlacesClient, PlaceLookup};
 use crate::utils::s3::S3ClientWrapper;
 use crate::utils::storage::{NoOpStorageService, StorageService};
+use crate::utils::telegram::{TelegramClient, TelegramLookup};
 use std::sync::Arc;
 
 #[derive(Clone)]
@@ -67,6 +72,7 @@ pub struct DiContainer {
     pub report_usecase: ReportUsecase,
     /// Business logic of the `moderation` feature.
     pub moderation_usecase: ModerationUsecase,
+    pub community_link_usecase: CommunityLinkUsecase,
     /// Shared cache: Redis when `REDIS_URL` is set, otherwise a no-op that never returns hits.
     pub redis_cache_service: TypedCache<Arc<dyn CacheService>>,
     /// Object storage: S3/R2/MinIO when the `S3_*` variables are set, otherwise a no-op that fails uploads/deletes.
@@ -124,6 +130,7 @@ impl DiContainer {
             storage_service,
             oauth_google,
             place_lookup,
+            Arc::new(TelegramClient::new()),
         )
     }
 
@@ -137,6 +144,7 @@ impl DiContainer {
         storage_service: Arc<dyn StorageService>,
         oauth_google: Option<OAuthGoogle>,
         place_lookup: Option<Arc<dyn PlaceLookup>>,
+        telegram: Arc<dyn TelegramLookup>,
     ) -> Self {
         // ---------------------------------------------------------------------------
         // Feature repositories
@@ -178,6 +186,10 @@ impl DiContainer {
         let report_repo = ReportRepositoryImpl::new(pool.clone());
         let report_presenter = ReportPresenterImpl::new();
 
+        let community_link_repo =
+            CommunityLinkRepositoryImpl::new(pool.clone(), typed_cache_service.clone());
+        let community_link_presenter = CommunityLinkPresenterImpl::new();
+
         Self {
             redis_cache_service: typed_cache_service.clone(),
             storage_service: storage_service.clone(),
@@ -209,6 +221,12 @@ impl DiContainer {
             moderation_usecase: ModerationUsecase::new(
                 moderation_repo_arc.clone(),
                 Arc::new(moderation_presenter.clone()),
+            ),
+            community_link_usecase: CommunityLinkUsecase::new(
+                Arc::new(community_link_repo),
+                Arc::new(community_link_presenter),
+                moderation_repo_arc.clone(),
+                telegram,
             ),
             common_usecase: CommonUsecase::new(
                 Arc::new(common_repo.clone()),

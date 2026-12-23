@@ -408,27 +408,60 @@ Creating/deleting a review atomically refreshes the target's `ratingAvg`/`review
 ### Saved / Bookmarks (all auth)
 
 ```http
-POST   /api/saved/create         # { kind: org|person|country|corridor, target_id, note?, list_name? }
+POST   /api/saved/create         # { kind: org|person|country|corridor|link, target_id, note?, list_name? }
 DELETE /api/saved/delete/{id}
 GET    /api/saved/list?kind=
 GET    /api/saved/counts         # per-kind counters for the Saved tab
+```
+
+### Community links (chats, channels, groups and bots)
+
+```http
+# Public: published links of one corridor. from_country_id and to_country_id are required;
+# q (name, description, handle), topic, city (that city + country-wide links),
+# platforms=telegram,whatsapp,facebook,viber, kinds=channel,chat,group,bot,
+# sort=recommended|newest, limit (default 20, max 100), offset
+GET    /api/community-link/list?from_country_id=&to_country_id=
+GET    /api/community-link/facets?from_country_id=&to_country_id=   # total, every topic with its count, cities
+GET    /api/community-link/fetch/{id}        # published links only
+GET    /api/community-link/mine              # auth; own links in every status, with moderationNote
+# auth; { from_country_id, to_country_id, url (link or @username), kind, name, topic,
+#   description?, city?, languages?, submitter_is_owner? }. Waits for moderation.
+#   Only https links of t.me, chat.whatsapp.com, whatsapp.com/channel, wa.me (bots),
+#   facebook.com and invite.viber.com; a corridor lists a community once
+#   (422, constraint community_links_url_corridor_key). Quota: 10 waiting, 20 a day,
+#   deleted ones included (moderators exempt); rate limit shared with organisation/create.
+#   An edit of a link that changed meanwhile is a 422: reload and try again.
+POST   /api/community-link/create
+# auth; { url }. What the link is: platform, stored url, handle, possible kinds and — for
+# Telegram, read from the public t.me page — name, description and member count.
+# Also done on create/update: a personal account or a missing username is a 422,
+# and t.me being unreachable only leaves the details empty.
+# Published Telegram links are read again every LINK_REFRESH_HOURS (24): only the
+# member count changes, and a link that no longer works is reported to moderators.
+POST   /api/community-link/preview
+PUT    /api/community-link/update/{id}       # creator or moderator; a creator edit of a live link → pending
+DELETE /api/community-link/delete/{id}       # creator or moderator
+PUT    /api/community-link/verify/{id}       # moderator; { verified }; not on their own link (admins can)
 ```
 
 ### Community check-ins & Reports
 
 ```http
 POST /api/organisation/checkin/{id}   # auth; { still_active?, tip? }; one per user and place (repeating updates it); detail payload gains a `community` block
-POST /api/report/create               # auth; { target_kind: org|person|conversation, target_id, reason }
+POST /api/report/create               # auth; { target_kind: org|person|conversation|link, target_id, reason }
 ```
 
 ### Moderation (moderator/admin role only)
 
 ```http
-GET  /api/moderation/queue?kind=      # pending orgs + people, with submit-time auto-check flags and open report counts
-POST /api/moderation/approve          # org -> live; person -> awaiting; a moderator cannot approve their own submission (admins can)
-POST /api/moderation/request-changes  # note REQUIRED; item stays pending
-POST /api/moderation/reject           # org -> rejected; person -> declined
+GET  /api/moderation/queue?kind=      # org|person|link: pending items, plus published links with open reports; auto-check flags, open report counts, a link's url
+POST /api/moderation/approve          # org/link -> live; person -> awaiting; a moderator cannot approve their own submission (admins can)
+POST /api/moderation/request-changes  # note REQUIRED; item stays pending (a published link goes back to pending)
+POST /api/moderation/reject           # org/link -> rejected; person -> declined
 ```
+
+Any decision on a community link also answers its open reports: approving dismisses them, the other two resolve them.
 
 Submissions record automatic checks into the queue: duplicate-nearby (same name within ~1 km), phone format sanity, and creator trust (≥3 live orgs / approved people).
 
@@ -447,6 +480,9 @@ Every user has a role (`users.role`): `user` (default), `moderator`, or `admin`.
 | Recommend people, vouch, review, save, report, check in | — | ✓ | ✓ | ✓ |
 | Delete review | — | own only | any | any |
 | Moderation queue and decisions | — | — | ✓ | ✓ |
+| Add a community link (goes to moderation as `pending`) | — | ✓ | ✓ | ✓ |
+| Edit/delete a community link | — | own only | any | any |
+| Mark a community link's owner as confirmed | — | — | not own | any |
 | Manage system tables (organisation types, country connections) | — | — | — | ✓ |
 
 Violations return `401 Unauthorized` (no/invalid token) or `403 Forbidden` (insufficient role/ownership). Invalid input — including database constraint violations such as a duplicate email — is `422 Unprocessable Entity`, with a generic message and the constraint name but never raw database details.
@@ -455,7 +491,7 @@ Violations return `401 Unauthorized` (no/invalid token) or `403 Forbidden` (insu
 
 ### Core Tables
 
-- **chats** - Chat links (legacy table, no API yet)
+- **community_links** (+`link_topics`) - Chats, channels, groups and bots of a corridor: platform, kind, topic, city, moderation `status`, owner-confirmed mark
 - **users** - User accounts (email unique case-insensitively), authentication and profile (name, bio, city, home country, locale `en/ru/uk`, `here_as`, RBAC `role`, notification settings)
 - **user_providers** - OAuth provider linkages
 - **corridors** - User corridors (from country → to country, one default per user)

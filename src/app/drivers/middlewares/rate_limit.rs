@@ -31,6 +31,12 @@ const SUBMIT_USER_MILLIS_PER_REQUEST: u64 = 30_000;
 const SUBMIT_IP_BURST: u32 = 10;
 const SUBMIT_IP_MILLIS_PER_REQUEST: u64 = 10_000;
 
+// Reading a link's page costs an outgoing request.
+const LOOKUP_USER_BURST: u32 = 10;
+const LOOKUP_USER_MILLIS_PER_REQUEST: u64 = 6_000;
+const LOOKUP_IP_BURST: u32 = 20;
+const LOOKUP_IP_MILLIS_PER_REQUEST: u64 = 3_000;
+
 /// Per-user limiter config (keyed by the authenticated user id).
 pub type UserRateLimitConfig = GovernorConfig<UserKeyExtractor, NoOpMiddleware>;
 
@@ -44,6 +50,9 @@ pub struct RateLimits {
     pub submit_ip: RateLimitConfig,
     /// `POST /organisation/create`, per user.
     pub submit_user: UserRateLimitConfig,
+    /// Routes that may read a page of another service (community links).
+    pub lookup_ip: RateLimitConfig,
+    pub lookup_user: UserRateLimitConfig,
 }
 
 impl RateLimits {
@@ -52,6 +61,8 @@ impl RateLimits {
             auth: auth_rate_limit(),
             submit_ip: build(SUBMIT_IP_BURST, SUBMIT_IP_MILLIS_PER_REQUEST),
             submit_user: build_user(SUBMIT_USER_BURST, SUBMIT_USER_MILLIS_PER_REQUEST),
+            lookup_ip: build(LOOKUP_IP_BURST, LOOKUP_IP_MILLIS_PER_REQUEST),
+            lookup_user: build_user(LOOKUP_USER_BURST, LOOKUP_USER_MILLIS_PER_REQUEST),
         }
     }
 
@@ -63,6 +74,8 @@ impl RateLimits {
             auth: build(100_000, 1),
             submit_ip: build(100_000, 1),
             submit_user: build_user(100_000, 1),
+            lookup_ip: build(100_000, 1),
+            lookup_user: build_user(100_000, 1),
         }
     }
 }

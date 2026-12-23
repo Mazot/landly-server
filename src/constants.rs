@@ -11,6 +11,8 @@ pub mod env_key {
     pub const GOOGLE_PLACES_API_KEY: &str = "GOOGLE_PLACES_API_KEY";
     pub const JWT_SECRET: &str = "JWT_SECRET";
     pub const JWT_EXPIRATION: &str = "JWT_EXPIRATION";
+    /// Hours between refreshes of community link member counts; 0 = off.
+    pub const LINK_REFRESH_HOURS: &str = "LINK_REFRESH_HOURS";
     /// Rate limiting keys clients by `Forwarded`/`X-Forwarded-For` when "true".
     pub const TRUST_PROXY_HEADERS: &str = "TRUST_PROXY_HEADERS";
 

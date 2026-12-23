@@ -11,6 +11,7 @@ use uuid::Uuid;
 pub enum TargetKind {
     Org,
     Person,
+    Link,
 }
 
 impl TargetKind {
@@ -18,6 +19,7 @@ impl TargetKind {
         match self {
             TargetKind::Org => "org",
             TargetKind::Person => "person",
+            TargetKind::Link => "link",
         }
     }
 }
@@ -29,6 +31,7 @@ impl TryFrom<&str> for TargetKind {
         match value {
             "org" => Ok(TargetKind::Org),
             "person" => Ok(TargetKind::Person),
+            "link" => Ok(TargetKind::Link),
             other => Err(AppError::UnprocessableEntity(
                 json!({ "error": format!("Unknown moderation kind: {}", other) }),
             )),
@@ -59,9 +62,9 @@ impl ModerationAction {
 pub struct ModerationEvent {
     /// Event ID.
     pub id: Uuid,
-    /// What was moderated: `org` or `person`.
+    /// What was moderated: `org`, `person` or `link`.
     pub target_kind: String,
-    /// ID of the organisation or person (no FK — polymorphic).
+    /// ID of the organisation, person or community link (no FK — polymorphic).
     pub target_id: Uuid,
     /// Moderator who acted; null for the automatic `submitted` event.
     pub moderator_id: Option<Uuid>,
@@ -75,21 +78,22 @@ pub struct ModerationEvent {
     pub created_at: NaiveDateTime,
 }
 
-/// One row of the moderation queue: a pending org or person with its latest
-/// event (incl. submit-time auto-check flags) and open reports count.
+/// One row of the moderation queue: a pending org, person or community link —
+/// or a published link with open reports — with its latest event (incl.
+/// submit-time auto-check flags) and open reports count.
 #[derive(Debug, Clone)]
 pub struct QueueItem {
-    /// Organisation or person.
+    /// Organisation, person or community link.
     pub kind: TargetKind,
-    /// ID of the pending organisation or person.
+    /// ID of the queued item.
     pub target_id: Uuid,
     /// Organisation or person name.
     pub name: String,
-    /// Current status (always pending while in the queue).
+    /// `pending`, or `live` for a published link that was reported.
     pub status: String,
     /// City, if given.
     pub city: Option<String>,
-    /// Creator of the organisation / recommender of the person.
+    /// Creator of the organisation or link / recommender of the person.
     pub submitted_by: Option<Uuid>,
     /// Submission time (UTC, no timezone).
     pub created_at: NaiveDateTime,
@@ -97,6 +101,8 @@ pub struct QueueItem {
     pub last_event: Option<ModerationEvent>,
     /// Number of `open` user reports against this item.
     pub open_reports: i64,
+    /// Where a community link leads, so it can be checked; `None` otherwise.
+    pub url: Option<String>,
 }
 
 #[cfg(test)]
@@ -105,7 +111,7 @@ mod tests {
 
     #[test]
     fn test_target_kind_round_trip() {
-        for kind in [TargetKind::Org, TargetKind::Person] {
+        for kind in [TargetKind::Org, TargetKind::Person, TargetKind::Link] {
             assert_eq!(TargetKind::try_from(kind.as_str()).unwrap(), kind);
         }
     }

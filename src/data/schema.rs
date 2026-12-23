@@ -1,12 +1,30 @@
 // @generated automatically by Diesel CLI.
 
 diesel::table! {
-    chats (id) {
+    community_links (id) {
         id -> Uuid,
-        app -> Nullable<Text>,
-        origin_country_connection_id -> Nullable<Uuid>,
-        link -> Nullable<Text>,
-        info -> Nullable<Text>,
+        from_country_id -> Uuid,
+        to_country_id -> Uuid,
+        platform -> Text,
+        kind -> Text,
+        url -> Text,
+        url_key -> Text,
+        handle -> Nullable<Text>,
+        name -> Text,
+        description -> Nullable<Text>,
+        topic -> Text,
+        city -> Nullable<Text>,
+        languages -> Array<Nullable<Text>>,
+        members_count -> Nullable<Int8>,
+        metadata_refreshed_at -> Nullable<Timestamp>,
+        verified -> Bool,
+        submitter_is_owner -> Bool,
+        status -> Text,
+        moderation_note -> Nullable<Text>,
+        created_by -> Nullable<Uuid>,
+        published_at -> Nullable<Timestamp>,
+        created_at -> Timestamp,
+        updated_at -> Timestamp,
     }
 }
 
@@ -79,6 +97,14 @@ diesel::table! {
         id -> Uuid,
         name -> Text,
         symbol -> Nullable<Text>,
+    }
+}
+
+diesel::table! {
+    link_topics (slug) {
+        slug -> Text,
+        title -> Text,
+        sort_order -> Int4,
     }
 }
 
@@ -291,7 +317,8 @@ diesel::table! {
     }
 }
 
-diesel::joinable!(chats -> countries_connections (origin_country_connection_id));
+diesel::joinable!(community_links -> link_topics (topic));
+diesel::joinable!(community_links -> users (created_by));
 diesel::joinable!(corridors -> users (user_id));
 diesel::joinable!(countries_connections -> countries (location_country_id));
 diesel::joinable!(countries_to_languages -> countries (country_id));
@@ -320,13 +347,14 @@ diesel::joinable!(users_to_languages -> languages (language_id));
 diesel::joinable!(users_to_languages -> users (user_id));
 
 diesel::allow_tables_to_appear_in_same_query!(
-    chats,
+    community_links,
     corridors,
     countries,
     countries_connections,
     countries_to_languages,
     images,
     languages,
+    link_topics,
     moderation_events,
     org_checkins,
     organisation_types,

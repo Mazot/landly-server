@@ -22,7 +22,7 @@ fn caller_user_id(req: &HttpRequest) -> Result<Uuid, AppError> {
     path = "/moderation/queue",
     context_path = "/api",
     responses(
-        (status = 200, description = "Pending orgs + people with last events and open reports", body = super::presenters::ModerationQueueResponse),
+        (status = 200, description = "Pending orgs, people and links, and reported links, with last events and open reports", body = super::presenters::ModerationQueueResponse),
         (status = 401, description = "Unauthorized", body = AppError),
         (status = 403, description = "Forbidden (moderator only)", body = AppError),
         (status = 500, description = "Internal server error", body = AppError)
@@ -50,7 +50,7 @@ pub async fn fetch_queue(
     context_path = "/api",
     request_body = ModerationDecisionRequest,
     responses(
-        (status = 200, description = "Approved: org goes live, person moves to awaiting"),
+        (status = 200, description = "Approved: org or link goes live, person moves to awaiting; a link's open reports are dismissed"),
         (status = 401, description = "Unauthorized", body = AppError),
         (status = 403, description = "Forbidden (moderator only)", body = AppError),
         (status = 404, description = "Target not found", body = AppError),
@@ -80,7 +80,7 @@ pub async fn approve(
     context_path = "/api",
     request_body = ModerationDecisionRequest,
     responses(
-        (status = 200, description = "Changes requested; item stays pending with the note"),
+        (status = 200, description = "Changes requested; the item is pending with the note"),
         (status = 401, description = "Unauthorized", body = AppError),
         (status = 403, description = "Forbidden (moderator only)", body = AppError),
         (status = 404, description = "Target not found", body = AppError),
@@ -111,7 +111,7 @@ pub async fn request_changes(
     context_path = "/api",
     request_body = ModerationDecisionRequest,
     responses(
-        (status = 200, description = "Rejected: org marked rejected, person declined"),
+        (status = 200, description = "Rejected: org or link marked rejected, person declined"),
         (status = 401, description = "Unauthorized", body = AppError),
         (status = 403, description = "Forbidden (moderator only)", body = AppError),
         (status = 404, description = "Target not found", body = AppError),

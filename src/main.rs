@@ -53,6 +53,7 @@ pub fn build_openapi() -> utoipa::openapi::OpenApi {
     openapi.merge(app::features::saved::ApiDoc::openapi());
     openapi.merge(app::features::report::ApiDoc::openapi());
     openapi.merge(app::features::moderation::ApiDoc::openapi());
+    openapi.merge(app::features::community_link::ApiDoc::openapi());
 
     openapi
 }
@@ -87,6 +88,14 @@ pub(crate) fn configure_api(
     .configure(features::saved::config::configure_services)
     .configure(features::report::config::configure_services)
     .configure(features::moderation::config::configure_services)
+    .configure(
+        features::community_link::config::create_configure_services_closure(
+            limits.submit_ip.clone(),
+            limits.submit_user.clone(),
+            limits.lookup_ip,
+            limits.lookup_user,
+        ),
+    )
     .configure(
         features::organisation::config::create_configure_services_closure(
             cache.clone(),
@@ -136,6 +145,17 @@ async fn main() -> std::io::Result<()> {
     let rate_limits = rate_limit::RateLimits::new();
     // Optional: without it the GET /common/* response cache is simply off.
     let redis_url = std::env::var(constants::env_key::REDIS_URL).ok();
+
+    // Member counts of Telegram links; LINK_REFRESH_HOURS=0 turns it off.
+    let link_refresh = std::env::var(constants::env_key::LINK_REFRESH_HOURS).ok();
+    if let Some(every) =
+        app::features::community_link::jobs::refresh_interval(link_refresh.as_deref())
+    {
+        app::features::community_link::jobs::spawn_member_count_refresh(
+            app_state.di_container.community_link_usecase.clone(),
+            every,
+        );
+    }
 
     HttpServer::new(move || {
         let cache = app_state.di_container.redis_cache_service.clone();
