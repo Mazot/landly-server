@@ -331,7 +331,6 @@ impl CommunityLinkUsecase {
         }
         let kind = LinkKind::try_from(input.kind.as_str())?;
         let parsed = parse_link(&input.url)?;
-        ensure_kind_matches(&parsed, None, kind)?;
         self.ensure_submission_quota(input.caller_user_id)?;
         let parsed_is_number = parsed.url_key.starts_with("whatsapp:+");
         // After the quota, so it also bounds the outgoing requests.
@@ -1049,6 +1048,23 @@ mod tests {
                 .unwrap();
             assert_eq!(repo.created.lock().unwrap()[0].members_count, None);
         }
+    }
+
+    #[actix_web::test]
+    async fn test_a_bot_is_accepted_on_telegrams_word() {
+        let (usecase, repo) = usecase_seeing(Some(TelegramPage::Community(TelegramCommunity {
+            kind: TelegramCommunityKind::Bot,
+            name: "BotFather".to_string(),
+            description: None,
+            members: None,
+        })));
+
+        usecase
+            .create_link(input("@BotFather", "bot"))
+            .await
+            .unwrap();
+
+        assert_eq!(repo.created.lock().unwrap()[0].kind, "bot");
     }
 
     #[test]
