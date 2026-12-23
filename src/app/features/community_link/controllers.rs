@@ -319,13 +319,18 @@ pub async fn verify_link(
 /// DB-backed HTTP tests (skipped without TEST_DATABASE_URL, see test_support).
 #[cfg(test)]
 mod http_tests {
+    use crate::app::features::community_link::repositories::{
+        CommunityLinkRepository, CommunityLinkRepositoryImpl,
+    };
     use crate::data::schema::community_links;
     use crate::test_support::{self as ts, TestUser, call, require_db, test_app};
+    use crate::utils::cache::{CacheService, NoOpCacheService, TypedCache};
     use crate::utils::db::DbPool;
     use actix_web::http::{Method, StatusCode};
     use diesel::prelude::*;
     use serde_json::{Value, json};
     use serial_test::serial;
+    use std::sync::Arc;
     use uuid::Uuid;
 
     /// A fresh corridor, so the test sees only its own links.
@@ -461,6 +466,59 @@ mod http_tests {
         for private in ["createdBy", "moderationNote", "submitterIsOwner", "status"] {
             assert!(one.get(private).is_none(), "{private} must not be public");
         }
+    }
+
+    #[actix_web::test]
+    #[serial(jwt_env)]
+    async fn test_refresh_queries_and_the_automatic_report() {
+        let pool = require_db!();
+        let app = test_app!(pool);
+        let me = ts::user(&pool, "user");
+        let (status, created) = call(
+            &app,
+            Method::POST,
+            "/api/community-link/create",
+            Some(&me.token),
+            Some(body(corridor(&pool), json!({}))),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+        let id: Uuid = created["id"].as_str().unwrap().parse().unwrap();
+        let repo = CommunityLinkRepositoryImpl::new(
+            pool.clone(),
+            TypedCache::new(Arc::new(NoOpCacheService) as Arc<dyn CacheService>),
+        );
+        let now = chrono::Utc::now().naive_utc();
+        let due = |before| {
+            repo.list_telegram_due(before)
+                .unwrap()
+                .iter()
+                .any(|link| link.id == id)
+        };
+
+        assert!(!due(now), "a pending link is not refreshed");
+        publish(&pool, &id.to_string());
+        assert!(due(now), "never read");
+        repo.store_members_count(id, Some(7), now).unwrap();
+        assert!(!due(now - chrono::Duration::hours(1)), "read just now");
+        assert!(due(now + chrono::Duration::hours(1)));
+
+        repo.report_once(id, "gone").unwrap();
+        repo.report_once(id, "gone").unwrap();
+        let conn = &mut pool.get().unwrap();
+        let filed: i64 = crate::data::schema::reports::table
+            .filter(crate::data::schema::reports::target_id.eq(id))
+            .count()
+            .get_result(conn)
+            .unwrap();
+        assert_eq!(filed, 1);
+        let (count, updated_at): (Option<i64>, chrono::NaiveDateTime) = community_links::table
+            .find(id)
+            .select((community_links::members_count, community_links::updated_at))
+            .first(conn)
+            .unwrap();
+        assert_eq!(count, Some(7));
+        assert!(updated_at < now, "a refresh is not an edit");
     }
 
     #[actix_web::test]

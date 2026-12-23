@@ -15,14 +15,20 @@ use crate::utils::telegram::{
 };
 use crate::utils::validation::{self as v, limits};
 use actix_web::HttpResponse;
+use chrono::NaiveDateTime;
 use serde_json::json;
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 use uuid::Uuid;
 
 /// Non-moderators may have at most this many links waiting for moderation.
 const MAX_PENDING_PER_USER: i64 = 10;
 /// …and submit at most this many in a rolling 24 hours.
 const MAX_SUBMISSIONS_PER_DAY: i64 = 20;
+/// Failed reads in a row after which a refresh pass gives up: t.me is down or
+/// refusing.
+const MAX_FAILURES_IN_A_ROW: usize = 5;
+/// The reason of the report a refresh files for a link that no longer works.
+const GONE_REASON: &str = "Automatic check: Telegram no longer shows a community at this address";
 /// Published links from which a submitter counts as trusted.
 const TRUSTED_LIVE_LINKS: i64 = 3;
 
@@ -72,6 +78,17 @@ pub struct UpdateLinkUsecaseInput {
     pub topic: Option<String>,
     pub city: Option<String>,
     pub languages: Option<Vec<String>>,
+}
+
+/// What one refresh pass did.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct RefreshSummary {
+    /// Counts read again.
+    pub read: usize,
+    /// Links Telegram no longer shows as a community.
+    pub gone: usize,
+    /// Pages that told nothing or could not be fetched.
+    pub unread: usize,
 }
 
 enum ManagedBy {
@@ -171,6 +188,61 @@ impl CommunityLinkUsecase {
             )),
             Ok(TelegramPage::Unknown) | Err(_) => Ok(None),
         }
+    }
+
+    /// Reads the Telegram pages of published links last read before
+    /// `read_before` and stores the member counts, `pause` apart. Only the
+    /// count changes: name and kind stay as the moderator approved them. A link
+    /// that now leads nowhere, or to a person, loses its count and is reported
+    /// to the moderators; it stays published until they decide.
+    pub async fn refresh_member_counts(
+        &self,
+        read_before: NaiveDateTime,
+        pause: Duration,
+    ) -> Result<RefreshSummary, AppError> {
+        let mut summary = RefreshSummary::default();
+        let mut failures_in_a_row = 0;
+
+        for (index, link) in self
+            .link_repo
+            .list_telegram_due(read_before)?
+            .into_iter()
+            .enumerate()
+        {
+            if index > 0 {
+                actix_web::rt::time::sleep(pause).await;
+            }
+            let page = match self.telegram.lookup(&link.url).await {
+                Ok(page) => page,
+                Err(_) => {
+                    summary.unread += 1;
+                    failures_in_a_row += 1;
+                    if failures_in_a_row >= MAX_FAILURES_IN_A_ROW {
+                        log::warn!("community link refresh: t.me keeps failing, giving up");
+                        break;
+                    }
+                    continue;
+                }
+            };
+            failures_in_a_row = 0;
+
+            let now = chrono::Utc::now().naive_utc();
+            match page {
+                TelegramPage::Community(community) => {
+                    self.link_repo
+                        .store_members_count(link.id, community.members, now)?;
+                    summary.read += 1;
+                }
+                TelegramPage::NotFound | TelegramPage::PersonalAccount => {
+                    self.link_repo.store_members_count(link.id, None, now)?;
+                    self.link_repo.report_once(link.id, GONE_REASON)?;
+                    summary.gone += 1;
+                }
+                TelegramPage::Unknown => summary.unread += 1,
+            }
+        }
+
+        Ok(summary)
     }
 
     pub async fn preview_link(&self, url: String) -> Result<HttpResponse, AppError> {
@@ -526,7 +598,6 @@ mod tests {
     use crate::app::features::moderation::entities::{ModerationAction, QueueItem};
     use crate::app::features::user::entities::UserRole;
     use crate::utils::telegram::TelegramFuture;
-    use chrono::NaiveDateTime;
     use std::sync::Mutex;
 
     /// Records what reached the repository so rejected calls can be proven not
@@ -540,6 +611,10 @@ mod tests {
         created: Mutex<Vec<NewCommunityLink>>,
         updated: Mutex<Vec<UpdateCommunityLink>>,
         deleted: Mutex<Vec<Uuid>>,
+        /// What `list_telegram_due` answers.
+        due: Vec<CommunityLink>,
+        counts: Mutex<Vec<(Uuid, Option<i64>)>>,
+        reported: Mutex<Vec<Uuid>>,
     }
 
     fn link(created_by: Uuid, status: &str) -> CommunityLink {
@@ -632,6 +707,28 @@ mod tests {
             _since: NaiveDateTime,
         ) -> Result<i64, AppError> {
             Ok(self.today)
+        }
+
+        fn list_telegram_due(
+            &self,
+            _read_before: NaiveDateTime,
+        ) -> Result<Vec<CommunityLink>, AppError> {
+            Ok(self.due.clone())
+        }
+
+        fn store_members_count(
+            &self,
+            id: Uuid,
+            members_count: Option<i64>,
+            _read_at: NaiveDateTime,
+        ) -> Result<(), AppError> {
+            self.counts.lock().unwrap().push((id, members_count));
+            Ok(())
+        }
+
+        fn report_once(&self, id: Uuid, _reason: &str) -> Result<(), AppError> {
+            self.reported.lock().unwrap().push(id);
+            Ok(())
         }
 
         fn fetch_user_role(&self, _user_id: Uuid) -> Result<UserRole, AppError> {
@@ -1115,5 +1212,96 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(repo.updated.lock().unwrap().len(), 1);
+    }
+
+    /// Answers the lookups in turn; `None` stands for t.me being down.
+    struct ScriptedTelegram(Mutex<std::collections::VecDeque<Option<TelegramPage>>>);
+
+    impl TelegramLookup for ScriptedTelegram {
+        fn lookup<'a>(&'a self, _url: &'a str) -> TelegramFuture<'a> {
+            Box::pin(async move {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .expect("no more lookups expected")
+                    .ok_or(AppError::InternalServerError)
+            })
+        }
+    }
+
+    async fn refresh(
+        due: usize,
+        pages: Vec<Option<TelegramPage>>,
+    ) -> (RefreshSummary, Arc<StubRepo>) {
+        let repo = Arc::new(StubRepo {
+            due: (0..due).map(|_| link(Uuid::new_v4(), "live")).collect(),
+            ..Default::default()
+        });
+        let usecase = CommunityLinkUsecase::new(
+            repo.clone(),
+            Arc::new(CommunityLinkPresenterImpl::new()),
+            Arc::new(StubModeration::default()),
+            Arc::new(ScriptedTelegram(Mutex::new(pages.into()))),
+        );
+        let summary = usecase
+            .refresh_member_counts(chrono::Utc::now().naive_utc(), Duration::ZERO)
+            .await
+            .unwrap();
+
+        (summary, repo)
+    }
+
+    #[actix_web::test]
+    async fn test_refresh_stores_counts_and_reports_links_that_are_gone() {
+        let community = TelegramPage::Community(TelegramCommunity {
+            kind: TelegramCommunityKind::Channel,
+            name: "Renamed on Telegram".to_string(),
+            description: None,
+            members: Some(2000),
+        });
+
+        let (summary, repo) = refresh(
+            4,
+            vec![
+                Some(community),
+                Some(TelegramPage::NotFound),
+                Some(TelegramPage::PersonalAccount),
+                Some(TelegramPage::Unknown),
+            ],
+        )
+        .await;
+
+        assert_eq!(
+            summary,
+            RefreshSummary {
+                read: 1,
+                gone: 2,
+                unread: 1
+            }
+        );
+        let ids: Vec<Uuid> = repo.due.iter().map(|l| l.id).collect();
+        assert_eq!(
+            *repo.counts.lock().unwrap(),
+            [(ids[0], Some(2000)), (ids[1], None), (ids[2], None)],
+            "a page that tells nothing keeps the old count"
+        );
+        assert_eq!(*repo.reported.lock().unwrap(), [ids[1], ids[2]]);
+        assert!(
+            repo.updated.lock().unwrap().is_empty(),
+            "name and status are not edited"
+        );
+    }
+
+    #[actix_web::test]
+    async fn test_refresh_gives_up_when_telegram_keeps_failing() {
+        let mut pages = vec![None, Some(TelegramPage::Unknown)];
+        pages.extend(vec![None; MAX_FAILURES_IN_A_ROW]);
+
+        // Ten links, but only seven are asked about.
+        let (summary, repo) = refresh(10, pages).await;
+
+        assert_eq!(summary.unread, MAX_FAILURES_IN_A_ROW + 2);
+        assert!(repo.counts.lock().unwrap().is_empty());
     }
 }

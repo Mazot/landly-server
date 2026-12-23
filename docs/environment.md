@@ -23,6 +23,7 @@ Moved out of AGENTS.md. Read before adding/renaming an `env::var`, changing `.en
 | `TRUST_PROXY_HEADERS` | no | `true` = rate limiter keys clients by `Forwarded`/`X-Forwarded-For` (only behind a proxy that overwrites them); default: TCP peer IP |
 | `DB_POOL_MAX_SIZE`, `DB_POOL_MIN_IDLE`, `DB_POOL_MAX_LIFETIME_SECS`, `DB_POOL_IDLE_TIMEOUT_SECS`, `DB_POOL_CONNECTION_TIMEOUT_SECS` | no | r2d2 Postgres pool tuning (`utils/db.rs`) |
 | `REDIS_POOL_*` (same five suffixes) | no | r2d2 Redis pool tuning (`utils/redis.rs`) |
+| `LINK_REFRESH_HOURS` | no | Hours between background refreshes of published Telegram links' member counts (default 24, `0` = off). Every running server instance does its own pass |
 | `RUST_LOG` | no | `env_logger` filter (compose default `info`) |
 | `TEST_DATABASE_URL` | no | Database for the DB-backed tests (`src/test_support.rs`); its name must contain `test`. Read from the env or that single key in `.env`; tests skip without it |
 | `REDIS_TEST_URL` | no | Enables the real-Redis cache tests in `utils/cache.rs` (use a scratch DB index such as `/15`); skipped without it |

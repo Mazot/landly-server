@@ -436,6 +436,8 @@ POST   /api/community-link/create
 # Telegram, read from the public t.me page — name, description and member count.
 # Also done on create/update: a personal account or a missing username is a 422,
 # and t.me being unreachable only leaves the details empty.
+# Published Telegram links are read again every LINK_REFRESH_HOURS (24): only the
+# member count changes, and a link that no longer works is reported to moderators.
 POST   /api/community-link/preview
 PUT    /api/community-link/update/{id}       # creator or moderator; a creator edit of a live link → pending
 DELETE /api/community-link/delete/{id}       # creator or moderator

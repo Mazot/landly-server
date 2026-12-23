@@ -1,6 +1,6 @@
 use super::entities::{
-    CityCount, CommunityLink, LinkFacets, LinkFilters, LinkSort, LinkStatus, LinkTopic,
-    NewCommunityLink, TopicCount, UpdateCommunityLink,
+    CityCount, CommunityLink, LinkFacets, LinkFilters, LinkPlatform, LinkSort, LinkStatus,
+    LinkTopic, NewCommunityLink, TopicCount, UpdateCommunityLink,
 };
 use crate::app::features::moderation::entities::TargetKind;
 use crate::app::features::saved::entities::SavedKind;
@@ -58,6 +58,24 @@ pub trait CommunityLinkRepository: Send + Sync + 'static {
     fn count_pending_created_by(&self, user_id: Uuid) -> Result<i64, AppError>;
 
     fn count_created_since(&self, user_id: Uuid, since: NaiveDateTime) -> Result<i64, AppError>;
+
+    /// Published Telegram links whose page was last read before `read_before`
+    /// (or never), the longest unread first.
+    fn list_telegram_due(&self, read_before: NaiveDateTime)
+    -> Result<Vec<CommunityLink>, AppError>;
+
+    /// What the platform's page said at `read_at`. Not an edit: status and
+    /// `updated_at` stay as they are.
+    fn store_members_count(
+        &self,
+        id: Uuid,
+        members_count: Option<i64>,
+        read_at: NaiveDateTime,
+    ) -> Result<(), AppError>;
+
+    /// Files a report with no reporter, so moderators see the link; once per
+    /// link and `reason`, whatever became of the earlier one.
+    fn report_once(&self, id: Uuid, reason: &str) -> Result<(), AppError>;
 
     fn fetch_user_role(&self, user_id: Uuid) -> Result<UserRole, AppError>;
 }
@@ -340,6 +358,68 @@ impl CommunityLinkRepository for CommunityLinkRepositoryImpl {
             .filter(community_links::created_at.ge(since))
             .count()
             .get_result(conn)?)
+    }
+
+    fn list_telegram_due(
+        &self,
+        read_before: NaiveDateTime,
+    ) -> Result<Vec<CommunityLink>, AppError> {
+        let conn = &mut self.pool.get()?;
+
+        Ok(community_links::table
+            .filter(community_links::status.eq(LinkStatus::Live.as_str()))
+            .filter(community_links::platform.eq(LinkPlatform::Telegram.as_str()))
+            .filter(
+                community_links::metadata_refreshed_at
+                    .is_null()
+                    .or(community_links::metadata_refreshed_at.lt(read_before)),
+            )
+            .order((
+                community_links::metadata_refreshed_at.asc().nulls_first(),
+                community_links::id.asc(),
+            ))
+            .load::<CommunityLink>(conn)?)
+    }
+
+    fn store_members_count(
+        &self,
+        id: Uuid,
+        members_count: Option<i64>,
+        read_at: NaiveDateTime,
+    ) -> Result<(), AppError> {
+        let conn = &mut self.pool.get()?;
+        diesel::update(community_links::table.find(id))
+            .set((
+                community_links::members_count.eq(members_count),
+                community_links::metadata_refreshed_at.eq(read_at),
+            ))
+            .execute(conn)?;
+        self.invalidate();
+
+        Ok(())
+    }
+
+    fn report_once(&self, id: Uuid, reason: &str) -> Result<(), AppError> {
+        let conn = &mut self.pool.get()?;
+        let filed: bool = diesel::select(diesel::dsl::exists(
+            reports::table
+                .filter(reports::target_kind.eq(TargetKind::Link.as_str()))
+                .filter(reports::target_id.eq(id))
+                .filter(reports::reporter_id.is_null())
+                .filter(reports::reason.eq(reason)),
+        ))
+        .get_result(conn)?;
+        if !filed {
+            diesel::insert_into(reports::table)
+                .values((
+                    reports::target_kind.eq(TargetKind::Link.as_str()),
+                    reports::target_id.eq(id),
+                    reports::reason.eq(reason),
+                ))
+                .execute(conn)?;
+        }
+
+        Ok(())
     }
 
     fn fetch_user_role(&self, user_id: Uuid) -> Result<UserRole, AppError> {
