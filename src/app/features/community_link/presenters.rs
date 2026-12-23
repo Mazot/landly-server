@@ -1,4 +1,4 @@
-use super::entities::{CommunityLink, LinkFacets};
+use super::entities::{CommunityLink, LinkFacets, LinkPreview};
 use actix_web::HttpResponse;
 use chrono::NaiveDateTime;
 use serde::{Deserialize, Serialize};
@@ -13,6 +13,43 @@ pub trait CommunityLinkPresenter: Send + Sync + 'static {
     fn to_own_json(&self, link: CommunityLink) -> HttpResponse;
     fn to_own_multi_json(&self, links: Vec<CommunityLink>) -> HttpResponse;
     fn to_facets_json(&self, facets: LinkFacets) -> HttpResponse;
+    fn to_preview_json(&self, preview: LinkPreview) -> HttpResponse;
+}
+
+/// What the form can fill in from the link alone.
+#[derive(Deserialize, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkPreviewContent {
+    /// `telegram`, `whatsapp`, `facebook` or `viber`.
+    pub platform: String,
+    /// The https URL the link would be stored with.
+    pub url: String,
+    /// `@name` or a phone number; null for invite links.
+    pub handle: Option<String>,
+    /// Kinds this link can be; one when the platform told which.
+    pub kinds: Vec<String>,
+    /// Name, description and count are null when the platform does not tell.
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub members_count: Option<i64>,
+}
+
+impl From<LinkPreview> for LinkPreviewContent {
+    fn from(preview: LinkPreview) -> Self {
+        Self {
+            platform: preview.platform.as_str().to_string(),
+            url: preview.url,
+            handle: preview.handle,
+            kinds: preview
+                .kinds
+                .iter()
+                .map(|k| k.as_str().to_string())
+                .collect(),
+            name: preview.name,
+            description: preview.description,
+            members_count: preview.members_count,
+        }
+    }
 }
 
 /// A link as the catalogue shows it: nothing about who added it.
@@ -197,5 +234,9 @@ impl CommunityLinkPresenter for CommunityLinkPresenterImpl {
 
     fn to_facets_json(&self, facets: LinkFacets) -> HttpResponse {
         HttpResponse::Ok().json(LinkFacetsContent::from(facets))
+    }
+
+    fn to_preview_json(&self, preview: LinkPreview) -> HttpResponse {
+        HttpResponse::Ok().json(LinkPreviewContent::from(preview))
     }
 }

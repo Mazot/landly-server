@@ -432,6 +432,11 @@ GET    /api/community-link/mine              # auth; own links in every status, 
 #   (422, constraint community_links_url_corridor_key). Quota: 10 waiting, 20 a day
 #   (moderators exempt); rate limit shared with organisation/create.
 POST   /api/community-link/create
+# auth; { url }. What the link is: platform, stored url, handle, possible kinds and — for
+# Telegram, read from the public t.me page — name, description and member count.
+# Also done on create/update: a personal account or a missing username is a 422,
+# and t.me being unreachable only leaves the details empty.
+POST   /api/community-link/preview
 PUT    /api/community-link/update/{id}       # creator or moderator; a creator edit of a live link → pending
 DELETE /api/community-link/delete/{id}       # creator or moderator
 PUT    /api/community-link/verify/{id}       # moderator; { verified }; not on their own link (admins can)

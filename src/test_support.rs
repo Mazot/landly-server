@@ -19,6 +19,7 @@ use crate::data::models::{Country, CreateCountry, CreateOrganisationType, Organi
 use crate::data::schema::{organisation_types, organisations, users};
 use crate::error::AppError;
 use crate::utils::storage::{StorageFuture, StorageService};
+use crate::utils::telegram::{TelegramFuture, TelegramLookup, TelegramPage};
 use crate::utils::{db::DbPool, token};
 use actix_http::Request;
 use actix_web::{
@@ -138,6 +139,7 @@ macro_rules! test_app {
                 $storage,
                 None,
                 $places,
+                std::sync::Arc::new($crate::test_support::OfflineTelegram),
             ),
         };
         let cache = state.di_container.redis_cache_service.clone();
@@ -335,6 +337,15 @@ pub fn random_point() -> (f64, f64) {
     let lat = -60.0 + (n % 120_000) as f64 / 1000.0; // -60..60
     let lng = -170.0 + ((n >> 32) % 340_000) as f64 / 1000.0; // -170..170
     (lat, lng)
+}
+
+/// Tests never reach t.me: every link reads as one without details.
+pub struct OfflineTelegram;
+
+impl TelegramLookup for OfflineTelegram {
+    fn lookup<'a>(&'a self, _url: &'a str) -> TelegramFuture<'a> {
+        Box::pin(async { Ok(TelegramPage::Unknown) })
+    }
 }
 
 /// Storage that records what the app does to it. Uploads succeed; deletes

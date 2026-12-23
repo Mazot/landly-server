@@ -45,6 +45,7 @@ use crate::utils::cache::{CacheService, NoOpCacheService, RedisCacheService, Typ
 use crate::utils::google_places::{GooglePlacesClient, PlaceLookup};
 use crate::utils::s3::S3ClientWrapper;
 use crate::utils::storage::{NoOpStorageService, StorageService};
+use crate::utils::telegram::{TelegramClient, TelegramLookup};
 use std::sync::Arc;
 
 #[derive(Clone)]
@@ -129,6 +130,7 @@ impl DiContainer {
             storage_service,
             oauth_google,
             place_lookup,
+            Arc::new(TelegramClient::new()),
         )
     }
 
@@ -142,6 +144,7 @@ impl DiContainer {
         storage_service: Arc<dyn StorageService>,
         oauth_google: Option<OAuthGoogle>,
         place_lookup: Option<Arc<dyn PlaceLookup>>,
+        telegram: Arc<dyn TelegramLookup>,
     ) -> Self {
         // ---------------------------------------------------------------------------
         // Feature repositories
@@ -223,6 +226,7 @@ impl DiContainer {
                 Arc::new(community_link_repo),
                 Arc::new(community_link_presenter),
                 moderation_repo_arc.clone(),
+                telegram,
             ),
             common_usecase: CommonUsecase::new(
                 Arc::new(common_repo.clone()),

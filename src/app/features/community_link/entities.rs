@@ -96,6 +96,21 @@ impl LinkStatus {
     }
 }
 
+/// What is known about a link before it is submitted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkPreview {
+    pub platform: LinkPlatform,
+    /// Canonical https URL.
+    pub url: String,
+    pub handle: Option<String>,
+    /// Kinds this link can be.
+    pub kinds: Vec<LinkKind>,
+    /// `None` when the platform does not tell (only Telegram does).
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub members_count: Option<i64>,
+}
+
 /// Order of the catalogue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum LinkSort {

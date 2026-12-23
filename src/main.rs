@@ -92,6 +92,8 @@ pub(crate) fn configure_api(
         features::community_link::config::create_configure_services_closure(
             limits.submit_ip.clone(),
             limits.submit_user.clone(),
+            limits.lookup_ip,
+            limits.lookup_user,
         ),
     )
     .configure(

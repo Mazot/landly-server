@@ -39,6 +39,12 @@ pub struct MyLinksQueryRequest {
 }
 
 #[derive(Debug, Deserialize, Serialize, ToSchema)]
+pub struct PreviewLinkRequest {
+    /// Link or `@username` (Telegram).
+    pub url: String,
+}
+
+#[derive(Debug, Deserialize, Serialize, ToSchema)]
 pub struct CreateLinkRequest {
     pub from_country_id: Uuid,
     pub to_country_id: Uuid,

@@ -183,7 +183,7 @@ struct AuthRequiredRoute {
     method: Method,
 }
 
-const AUTH_REQUIRED_ROUTES: [AuthRequiredRoute; 41] = [
+const AUTH_REQUIRED_ROUTES: [AuthRequiredRoute; 42] = [
     // community links: the catalogue is public, everything that is the
     // caller's own or changes a link needs a session.
     AuthRequiredRoute {
@@ -192,6 +192,10 @@ const AUTH_REQUIRED_ROUTES: [AuthRequiredRoute; 41] = [
     },
     AuthRequiredRoute {
         path: "/api/community-link/create",
+        method: Method::POST,
+    },
+    AuthRequiredRoute {
+        path: "/api/community-link/preview",
         method: Method::POST,
     },
     AuthRequiredRoute {
@@ -431,7 +435,7 @@ mod tests {
 
     #[test]
     fn test_auth_required_routes_count() {
-        assert_eq!(AUTH_REQUIRED_ROUTES.len(), 41);
+        assert_eq!(AUTH_REQUIRED_ROUTES.len(), 42);
     }
 
     /// The claim flow must stay public: the token IS the credential, and

@@ -1,7 +1,7 @@
 use super::{
     requests::{
         CreateLinkRequest, LinkFacetsQueryRequest, ListLinksQueryRequest, MyLinksQueryRequest,
-        UpdateLinkRequest, VerifyLinkRequest,
+        PreviewLinkRequest, UpdateLinkRequest, VerifyLinkRequest,
     },
     usecases::{CreateLinkUsecaseInput, ListLinksUsecaseInput, UpdateLinkUsecaseInput},
 };
@@ -184,6 +184,33 @@ pub async fn create_link(
             languages: form.languages.unwrap_or_default(),
             submitter_is_owner: form.submitter_is_owner.unwrap_or(false),
         })
+        .await
+}
+
+// [authorship] AI-generated (Claude).
+#[utoipa::path(
+    post,
+    path = "/community-link/preview",
+    context_path = "/api",
+    request_body = PreviewLinkRequest,
+    responses(
+        (status = 200, description = "What the link is, with Telegram's name, description and count when it tells", body = super::presenters::LinkPreviewContent),
+        (status = 401, description = "Unauthorized", body = AppError),
+        (status = 422, description = "Unsupported link, unknown Telegram username or a personal account", body = AppError),
+        (status = 429, description = "Rate limit", body = AppError),
+        (status = 500, description = "Internal server error", body = AppError)
+    ),
+    tag = "Community link"
+)]
+pub async fn preview_link(
+    state: Data<AppState>,
+    form: Json<PreviewLinkRequest>,
+) -> Result<HttpResponse, AppError> {
+    state
+        .di_container
+        .community_link_usecase
+        .preview_link(form.into_inner().url)
+        .await
 }
 
 // [authorship] AI-generated (Claude).
@@ -212,19 +239,23 @@ pub async fn update_link(
     let caller = caller_user_id(&req)?;
     let form = form.into_inner();
 
-    state.di_container.community_link_usecase.update_link(
-        id.into_inner(),
-        caller,
-        UpdateLinkUsecaseInput {
-            url: form.url,
-            kind: form.kind,
-            name: form.name,
-            description: form.description,
-            topic: form.topic,
-            city: form.city,
-            languages: form.languages,
-        },
-    )
+    state
+        .di_container
+        .community_link_usecase
+        .update_link(
+            id.into_inner(),
+            caller,
+            UpdateLinkUsecaseInput {
+                url: form.url,
+                kind: form.kind,
+                name: form.name,
+                description: form.description,
+                topic: form.topic,
+                city: form.city,
+                languages: form.languages,
+            },
+        )
+        .await
 }
 
 // [authorship] AI-generated (Claude).
@@ -430,6 +461,37 @@ mod http_tests {
         for private in ["createdBy", "moderationNote", "submitterIsOwner", "status"] {
             assert!(one.get(private).is_none(), "{private} must not be public");
         }
+    }
+
+    #[actix_web::test]
+    #[serial(jwt_env)]
+    async fn test_preview_needs_a_session_and_a_supported_link() {
+        let pool = require_db!();
+        let app = test_app!(pool);
+        let me = ts::user(&pool, "user");
+        let preview = async |token: Option<&str>, url: &str| {
+            call(
+                &app,
+                Method::POST,
+                "/api/community-link/preview",
+                token,
+                Some(json!({ "url": url })),
+            )
+            .await
+        };
+
+        let (status, _) = preview(None, "@berlin_chat").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _) = preview(Some(&me.token), "https://evil.example/x").await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+        let (status, body) = preview(Some(&me.token), "t.me/Berlin_Chat").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["platform"], "telegram");
+        assert_eq!(body["url"], "https://t.me/Berlin_Chat");
+        assert_eq!(body["handle"], "@Berlin_Chat");
+        assert_eq!(body["kinds"], json!(["channel", "chat", "group"]));
+        assert_eq!(body["name"], Value::Null);
     }
 
     #[actix_web::test]
