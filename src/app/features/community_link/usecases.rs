@@ -101,19 +101,16 @@ fn cut(text: &str, max: usize) -> String {
     text.chars().take(max).collect()
 }
 
-/// The kinds the link can be, narrowed by what the platform says it is.
+/// The kinds the link can be. What the platform says wins over what the URL
+/// suggests: a few bots (`@BotFather`) do not end in "bot".
 fn possible_kinds(link: &ParsedLink, community: Option<&TelegramCommunity>) -> Vec<LinkKind> {
-    let told: &[LinkKind] = match community.map(|c| c.kind) {
+    let kinds: &[LinkKind] = match community.map(|c| c.kind) {
         Some(TelegramCommunityKind::Channel) => &[LinkKind::Channel],
         Some(TelegramCommunityKind::Group) => &[LinkKind::Chat, LinkKind::Group],
         Some(TelegramCommunityKind::Bot) => &[LinkKind::Bot],
         None => link.kinds,
     };
-    link.kinds
-        .iter()
-        .copied()
-        .filter(|kind| told.contains(kind))
-        .collect()
+    kinds.to_vec()
 }
 
 fn ensure_kind_matches(
@@ -437,11 +434,15 @@ impl CommunityLinkUsecase {
         if input.url.is_some() || input.kind.is_some() {
             let parsed = parse_link(input.url.as_deref().unwrap_or(&existing.url))?;
             let kind = LinkKind::try_from(input.kind.as_deref().unwrap_or(&existing.kind))?;
-            ensure_kind_matches(&parsed, None, kind)?;
+            // An unchanged link keeps the kind it was accepted with.
+            let same_link = parsed.url_key == existing.url_key;
+            if same_link && kind.as_str() != existing.kind {
+                ensure_kind_matches(&parsed, None, kind)?;
+            }
             changes.kind = Some(kind.as_str().to_string());
 
             // Another community: nothing confirmed about the old one carries over.
-            if parsed.url_key != existing.url_key {
+            if !same_link {
                 let community = self.look_up(&parsed).await?;
                 ensure_kind_matches(&parsed, community.as_ref(), kind)?;
                 changes.verified = Some(false);
@@ -1067,5 +1068,36 @@ mod tests {
             members: None,
         };
         assert_eq!(possible_kinds(&link, Some(&channel)), [LinkKind::Channel]);
+        // A bot whose username does not say so.
+        let bot = TelegramCommunity {
+            kind: TelegramCommunityKind::Bot,
+            ..channel
+        };
+        let father = parse_link("@BotFather").unwrap();
+        assert_eq!(possible_kinds(&father, Some(&bot)), [LinkKind::Bot]);
+    }
+
+    #[actix_web::test]
+    async fn test_editing_an_unchanged_link_keeps_its_accepted_kind() {
+        let owner = Uuid::new_v4();
+        let mut father = link(owner, "pending");
+        father.url = "https://t.me/BotFather".to_string();
+        father.url_key = "telegram:botfather".to_string();
+        father.kind = "bot".to_string();
+        let (usecase, repo) = usecase(StubRepo {
+            existing: Some(father),
+            ..Default::default()
+        });
+        let edit = |kind: &str| UpdateLinkUsecaseInput {
+            kind: Some(kind.to_string()),
+            name: Some("Bot".to_string()),
+            ..Default::default()
+        };
+
+        usecase
+            .update_link(Uuid::new_v4(), owner, edit("bot"))
+            .await
+            .unwrap();
+        assert_eq!(repo.updated.lock().unwrap().len(), 1);
     }
 }
