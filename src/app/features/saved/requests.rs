@@ -4,7 +4,7 @@ use uuid::Uuid;
 
 #[derive(Debug, Deserialize, Serialize, ToSchema)]
 pub struct CreateSavedRequest {
-    /// "org" | "person" | "country" | "corridor"
+    /// "org" | "person" | "country" | "corridor" | "link"
     pub kind: String,
     /// ID of the saved item (no FK — polymorphic). Each item can be saved once per user.
     pub target_id: Uuid,

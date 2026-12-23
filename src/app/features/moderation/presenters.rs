@@ -40,17 +40,17 @@ impl From<ModerationEvent> for ModerationEventContent {
 #[derive(Deserialize, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ModerationQueueItemContent {
-    /// "org" or "person"
+    /// "org", "person" or "link"
     pub kind: String,
-    /// ID of the pending organisation or person.
+    /// ID of the queued item.
     pub target_id: Uuid,
-    /// Organisation or person name.
+    /// Name of the organisation, person or link.
     pub name: String,
-    /// Current status (always pending while in the queue).
+    /// `pending`, or `live` for a published link that was reported.
     pub status: String,
     /// City, if given.
     pub city: Option<String>,
-    /// Creator of the organisation / recommender of the person.
+    /// Creator of the organisation or link / recommender of the person.
     pub submitted_by: Option<Uuid>,
     /// Submission time (UTC, no timezone).
     pub created_at: NaiveDateTime,
@@ -58,6 +58,8 @@ pub struct ModerationQueueItemContent {
     pub last_event: Option<ModerationEventContent>,
     /// Number of `open` user reports against this item.
     pub open_reports: i64,
+    /// Where a community link leads; null for organisations and people.
+    pub url: Option<String>,
 }
 
 impl From<QueueItem> for ModerationQueueItemContent {
@@ -72,13 +74,14 @@ impl From<QueueItem> for ModerationQueueItemContent {
             created_at: item.created_at,
             last_event: item.last_event.map(ModerationEventContent::from),
             open_reports: item.open_reports,
+            url: item.url,
         }
     }
 }
 
 #[derive(Deserialize, Serialize, ToSchema)]
 pub struct ModerationQueueResponse {
-    /// Pending organisations and people, with flags and open report counts.
+    /// Pending items and reported links, with flags and open report counts.
     pub items: Vec<ModerationQueueItemContent>,
     /// Number of items returned.
     pub total: i64,

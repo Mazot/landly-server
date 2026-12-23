@@ -167,7 +167,7 @@ mod http_tests {
         .await;
         assert_eq!(
             counts,
-            json!({ "org": 2, "person": 1, "country": 1, "corridor": 0, "total": 4 })
+            json!({ "org": 2, "person": 1, "country": 1, "corridor": 0, "link": 0, "total": 4 })
         );
         let (_, orgs) = call(
             &app,

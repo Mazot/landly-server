@@ -408,7 +408,7 @@ Creating/deleting a review atomically refreshes the target's `ratingAvg`/`review
 ### Saved / Bookmarks (all auth)
 
 ```http
-POST   /api/saved/create         # { kind: org|person|country|corridor, target_id, note?, list_name? }
+POST   /api/saved/create         # { kind: org|person|country|corridor|link, target_id, note?, list_name? }
 DELETE /api/saved/delete/{id}
 GET    /api/saved/list?kind=
 GET    /api/saved/counts         # per-kind counters for the Saved tab
@@ -441,17 +441,19 @@ PUT    /api/community-link/verify/{id}       # moderator; { verified }; not on t
 
 ```http
 POST /api/organisation/checkin/{id}   # auth; { still_active?, tip? }; one per user and place (repeating updates it); detail payload gains a `community` block
-POST /api/report/create               # auth; { target_kind: org|person|conversation, target_id, reason }
+POST /api/report/create               # auth; { target_kind: org|person|conversation|link, target_id, reason }
 ```
 
 ### Moderation (moderator/admin role only)
 
 ```http
-GET  /api/moderation/queue?kind=      # pending orgs + people, with submit-time auto-check flags and open report counts
-POST /api/moderation/approve          # org -> live; person -> awaiting; a moderator cannot approve their own submission (admins can)
-POST /api/moderation/request-changes  # note REQUIRED; item stays pending
-POST /api/moderation/reject           # org -> rejected; person -> declined
+GET  /api/moderation/queue?kind=      # org|person|link: pending items, plus published links with open reports; auto-check flags, open report counts, a link's url
+POST /api/moderation/approve          # org/link -> live; person -> awaiting; a moderator cannot approve their own submission (admins can)
+POST /api/moderation/request-changes  # note REQUIRED; item stays pending (a published link goes back to pending)
+POST /api/moderation/reject           # org/link -> rejected; person -> declined
 ```
+
+Any decision on a community link also answers its open reports: approving dismisses them, the other two resolve them.
 
 Submissions record automatic checks into the queue: duplicate-nearby (same name within ~1 km), phone format sanity, and creator trust (≥3 live orgs / approved people).
 

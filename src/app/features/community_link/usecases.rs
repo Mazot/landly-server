@@ -7,6 +7,8 @@ use super::{
     repositories::CommunityLinkRepository,
     urls::{ParsedLink, parse_link},
 };
+use crate::app::features::moderation::entities::TargetKind;
+use crate::app::features::moderation::repositories::{ModerationRepository, SubmittedEventInput};
 use crate::error::AppError;
 use crate::utils::validation::{self as v, limits};
 use actix_web::HttpResponse;
@@ -18,11 +20,14 @@ use uuid::Uuid;
 const MAX_PENDING_PER_USER: i64 = 10;
 /// …and submit at most this many in a rolling 24 hours.
 const MAX_SUBMISSIONS_PER_DAY: i64 = 20;
+/// Published links from which a submitter counts as trusted.
+const TRUSTED_LIVE_LINKS: i64 = 3;
 
 #[derive(Clone)]
 pub struct CommunityLinkUsecase {
     link_repo: Arc<dyn CommunityLinkRepository>,
     link_presenter: Arc<dyn CommunityLinkPresenter>,
+    moderation_repo: Arc<dyn ModerationRepository>,
 }
 
 pub struct ListLinksUsecaseInput {
@@ -114,10 +119,24 @@ impl CommunityLinkUsecase {
     pub fn new(
         link_repo: Arc<dyn CommunityLinkRepository>,
         link_presenter: Arc<dyn CommunityLinkPresenter>,
+        moderation_repo: Arc<dyn ModerationRepository>,
     ) -> Self {
         Self {
             link_repo,
             link_presenter,
+            moderation_repo,
+        }
+    }
+
+    /// The `submitted` event the moderation queue reads its hints from
+    /// (best-effort: a failed write must not fail the submission).
+    fn record_submitted(&self, link_id: Uuid, flags: serde_json::Value) {
+        if let Err(e) = self.moderation_repo.record_submitted(SubmittedEventInput {
+            target_kind: TargetKind::Link,
+            target_id: link_id,
+            flags,
+        }) {
+            log::error!("no moderation event for community link {link_id}: {e:?}");
         }
     }
 
@@ -245,6 +264,7 @@ impl CommunityLinkUsecase {
         let parsed = parse_link(&input.url)?;
         ensure_kind_fits(&parsed, kind)?;
         self.ensure_submission_quota(input.caller_user_id)?;
+        let parsed_is_number = parsed.url_key.starts_with("whatsapp:+");
 
         let link = self.link_repo.create(NewCommunityLink {
             from_country_id: input.from_country_id,
@@ -265,6 +285,25 @@ impl CommunityLinkUsecase {
             status: LinkStatus::Pending.as_str().to_string(),
             created_by: input.caller_user_id,
         })?;
+
+        let live_links = self
+            .link_repo
+            .count_live_created_by(input.caller_user_id)
+            .unwrap_or(0);
+        self.record_submitted(
+            link.id,
+            json!({
+                "ownerClaimed": link.submitter_is_owner,
+                // A wa.me bot publishes a phone number: check it is not a person's.
+                "phoneNumber": parsed_is_number,
+                "listedElsewhere": self
+                    .link_repo
+                    .is_listed_elsewhere(&link.url_key, link.id)
+                    .unwrap_or(false),
+                "creatorLiveLinks": live_links,
+                "trustedVolunteer": live_links >= TRUSTED_LIVE_LINKS,
+            }),
+        );
 
         Ok(self.link_presenter.to_own_json(link))
     }
@@ -337,18 +376,24 @@ impl CommunityLinkUsecase {
             changes.handle = Some(parsed.handle);
         }
 
+        let mut resubmitted = None;
         if matches!(managed_by, ManagedBy::Creator) {
             if existing.status == LinkStatus::Live.as_str() {
                 changes.status = Some(LinkStatus::Pending.as_str().to_string());
                 changes.moderation_note = Some(None);
+                resubmitted = Some(json!({ "editedAfterApproval": true }));
             } else if existing.status == LinkStatus::Pending.as_str()
                 && existing.moderation_note.is_some()
             {
                 changes.moderation_note = Some(None);
+                resubmitted = Some(json!({ "resubmittedAfterChanges": true }));
             }
         }
 
         let link = self.link_repo.update(id, changes)?;
+        if let Some(flags) = resubmitted {
+            self.record_submitted(id, flags);
+        }
 
         Ok(self.link_presenter.to_own_json(link))
     }
@@ -399,6 +444,7 @@ mod tests {
     use super::*;
     use crate::app::features::community_link::entities::LinkFacets;
     use crate::app::features::community_link::presenters::CommunityLinkPresenterImpl;
+    use crate::app::features::moderation::entities::{ModerationAction, QueueItem};
     use crate::app::features::user::entities::UserRole;
     use chrono::NaiveDateTime;
     use std::sync::Mutex;
@@ -488,6 +534,14 @@ mod tests {
             Ok(())
         }
 
+        fn count_live_created_by(&self, _user_id: Uuid) -> Result<i64, AppError> {
+            Ok(0)
+        }
+
+        fn is_listed_elsewhere(&self, _url_key: &str, _id: Uuid) -> Result<bool, AppError> {
+            Ok(false)
+        }
+
         fn count_pending_created_by(&self, _user_id: Uuid) -> Result<i64, AppError> {
             Ok(self.pending)
         }
@@ -505,10 +559,62 @@ mod tests {
         }
     }
 
-    fn usecase(repo: StubRepo) -> (CommunityLinkUsecase, Arc<StubRepo>) {
+    /// Keeps the flags of the `submitted` events.
+    #[derive(Default)]
+    struct StubModeration {
+        submitted: Mutex<Vec<serde_json::Value>>,
+    }
+
+    impl ModerationRepository for StubModeration {
+        fn record_submitted(&self, input: SubmittedEventInput) -> Result<(), AppError> {
+            self.submitted.lock().unwrap().push(input.flags);
+            Ok(())
+        }
+
+        fn fetch_queue(&self, _kind: Option<TargetKind>) -> Result<Vec<QueueItem>, AppError> {
+            unimplemented!()
+        }
+
+        fn moderate(
+            &self,
+            _kind: TargetKind,
+            _target_id: Uuid,
+            _action: ModerationAction,
+            _note: Option<String>,
+            _moderator_id: Uuid,
+        ) -> Result<(), AppError> {
+            unimplemented!()
+        }
+
+        fn fetch_submitter(
+            &self,
+            _kind: TargetKind,
+            _target_id: Uuid,
+        ) -> Result<Option<Uuid>, AppError> {
+            unimplemented!()
+        }
+
+        fn fetch_user_role(&self, _user_id: Uuid) -> Result<UserRole, AppError> {
+            unimplemented!()
+        }
+    }
+
+    fn usecase_with_events(
+        repo: StubRepo,
+    ) -> (CommunityLinkUsecase, Arc<StubRepo>, Arc<StubModeration>) {
         let repo = Arc::new(repo);
-        let usecase =
-            CommunityLinkUsecase::new(repo.clone(), Arc::new(CommunityLinkPresenterImpl::new()));
+        let moderation = Arc::new(StubModeration::default());
+        let usecase = CommunityLinkUsecase::new(
+            repo.clone(),
+            Arc::new(CommunityLinkPresenterImpl::new()),
+            moderation.clone(),
+        );
+
+        (usecase, repo, moderation)
+    }
+
+    fn usecase(repo: StubRepo) -> (CommunityLinkUsecase, Arc<StubRepo>) {
+        let (usecase, repo, _) = usecase_with_events(repo);
 
         (usecase, repo)
     }
@@ -547,6 +653,27 @@ mod tests {
         assert_eq!(created.description, None, "a blank text is no text");
         assert_eq!(created.city.as_deref(), Some("Berlin"));
         assert!(created.submitter_is_owner);
+    }
+
+    #[test]
+    fn test_the_queue_is_told_about_submissions_and_resubmissions() {
+        let owner = Uuid::new_v4();
+        let (usecase, _, moderation) = usecase_with_events(StubRepo {
+            existing: Some(link(owner, "live")),
+            ..Default::default()
+        });
+
+        usecase
+            .create_link(input("https://wa.me/493000001122", "bot"))
+            .unwrap();
+        usecase
+            .update_link(Uuid::new_v4(), owner, Default::default())
+            .unwrap();
+
+        let events = moderation.submitted.lock().unwrap();
+        assert_eq!(events[0]["phoneNumber"], true);
+        assert_eq!(events[0]["trustedVolunteer"], false);
+        assert_eq!(events[1], json!({ "editedAfterApproval": true }));
     }
 
     #[test]

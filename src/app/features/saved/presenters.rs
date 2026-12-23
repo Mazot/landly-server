@@ -17,7 +17,7 @@ pub trait SavedPresenter: Send + Sync + 'static {
 pub struct SavedItemContent {
     /// Saved item ID.
     pub id: Uuid,
-    /// What is saved: `org`, `person`, `country` or `corridor`.
+    /// What is saved: `org`, `person`, `country`, `corridor` or `link`.
     pub kind: String,
     /// ID of the saved item (no FK — polymorphic). Each item can be saved once per user.
     pub target_id: Uuid,
@@ -61,6 +61,8 @@ pub struct SavedCountsContent {
     pub country: i64,
     /// Saved corridors.
     pub corridor: i64,
+    /// Saved community links.
+    pub link: i64,
     /// All saved items.
     pub total: i64,
 }
@@ -82,6 +84,7 @@ impl From<Vec<(String, i64)>> for SavedCountsContent {
             person: get(SavedKind::Person),
             country: get(SavedKind::Country),
             corridor: get(SavedKind::Corridor),
+            link: get(SavedKind::Link),
             total: counts.iter().map(|(_, c)| c).sum(),
         }
     }

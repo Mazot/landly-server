@@ -2,8 +2,10 @@ use super::entities::{
     CityCount, CommunityLink, LinkFacets, LinkFilters, LinkSort, LinkStatus, LinkTopic,
     NewCommunityLink, TopicCount, UpdateCommunityLink,
 };
+use crate::app::features::moderation::entities::TargetKind;
+use crate::app::features::saved::entities::SavedKind;
 use crate::app::features::user::entities::{User, UserRole};
-use crate::data::schema::{community_links, link_topics};
+use crate::data::schema::{community_links, link_topics, reports, saved_items};
 use crate::{
     error::AppError,
     utils::{
@@ -45,7 +47,13 @@ pub trait CommunityLinkRepository: Send + Sync + 'static {
 
     fn update(&self, id: Uuid, changes: UpdateCommunityLink) -> Result<CommunityLink, AppError>;
 
+    /// Also removes the bookmarks and reports that point at the link.
     fn delete(&self, id: Uuid) -> Result<(), AppError>;
+
+    fn count_live_created_by(&self, user_id: Uuid) -> Result<i64, AppError>;
+
+    /// Whether another corridor already publishes this community.
+    fn is_listed_elsewhere(&self, url_key: &str, id: Uuid) -> Result<bool, AppError>;
 
     fn count_pending_created_by(&self, user_id: Uuid) -> Result<i64, AppError>;
 
@@ -270,10 +278,48 @@ impl CommunityLinkRepository for CommunityLinkRepositoryImpl {
 
     fn delete(&self, id: Uuid) -> Result<(), AppError> {
         let conn = &mut self.pool.get()?;
-        diesel::delete(community_links::table.find(id)).execute(conn)?;
+        conn.transaction::<(), AppError, _>(|conn| {
+            diesel::delete(community_links::table.find(id)).execute(conn)?;
+            // Polymorphic rows have no FK to cascade from.
+            diesel::delete(
+                saved_items::table
+                    .filter(saved_items::kind.eq(SavedKind::Link.as_str()))
+                    .filter(saved_items::target_id.eq(id)),
+            )
+            .execute(conn)?;
+            diesel::delete(
+                reports::table
+                    .filter(reports::target_kind.eq(TargetKind::Link.as_str()))
+                    .filter(reports::target_id.eq(id)),
+            )
+            .execute(conn)?;
+            Ok(())
+        })?;
         self.invalidate();
 
         Ok(())
+    }
+
+    fn count_live_created_by(&self, user_id: Uuid) -> Result<i64, AppError> {
+        let conn = &mut self.pool.get()?;
+
+        Ok(community_links::table
+            .filter(community_links::created_by.eq(user_id))
+            .filter(community_links::status.eq(LinkStatus::Live.as_str()))
+            .count()
+            .get_result(conn)?)
+    }
+
+    fn is_listed_elsewhere(&self, url_key: &str, id: Uuid) -> Result<bool, AppError> {
+        let conn = &mut self.pool.get()?;
+
+        Ok(diesel::select(diesel::dsl::exists(
+            community_links::table
+                .filter(community_links::url_key.eq(url_key))
+                .filter(community_links::id.ne(id))
+                .filter(community_links::status.eq(LinkStatus::Live.as_str())),
+        ))
+        .get_result(conn)?)
     }
 
     fn count_pending_created_by(&self, user_id: Uuid) -> Result<i64, AppError> {

@@ -222,6 +222,7 @@ impl DiContainer {
             community_link_usecase: CommunityLinkUsecase::new(
                 Arc::new(community_link_repo),
                 Arc::new(community_link_presenter),
+                moderation_repo_arc.clone(),
             ),
             common_usecase: CommonUsecase::new(
                 Arc::new(common_repo.clone()),

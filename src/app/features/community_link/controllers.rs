@@ -434,6 +434,152 @@ mod http_tests {
 
     #[actix_web::test]
     #[serial(jwt_env)]
+    async fn test_moderation_reports_and_bookmarks() {
+        let pool = require_db!();
+        let app = test_app!(pool);
+        let me = ts::user(&pool, "user");
+        let moderator = ts::user(&pool, "moderator");
+        let corridor = corridor(&pool);
+        let (status, created) = call(
+            &app,
+            Method::POST,
+            "/api/community-link/create",
+            Some(&me.token),
+            Some(body(corridor, json!({ "submitter_is_owner": true }))),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+        let id = created["id"].as_str().unwrap().to_string();
+
+        let queued = async || {
+            let (status, queue) = call(
+                &app,
+                Method::GET,
+                "/api/moderation/queue?kind=link",
+                Some(&moderator.token),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{queue}");
+            queue["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["targetId"] == id.as_str())
+                .cloned()
+        };
+        let decide = async |action: &str, note: Option<&str>| {
+            let (status, body) = call(
+                &app,
+                Method::POST,
+                &format!("/api/moderation/{action}"),
+                Some(&moderator.token),
+                Some(json!({ "kind": "link", "target_id": id, "note": note })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        };
+        let report = async || {
+            let (status, body) = call(
+                &app,
+                Method::POST,
+                "/api/report/create",
+                Some(&me.token),
+                Some(json!({ "target_kind": "link", "target_id": id, "reason": "Asks for money" })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        };
+        let published = async || {
+            let (status, _) = call(
+                &app,
+                Method::GET,
+                &format!("/api/community-link/fetch/{id}"),
+                None,
+                None,
+            )
+            .await;
+            status == StatusCode::OK
+        };
+
+        let item = queued().await.expect("a new link is queued");
+        assert_eq!(item["status"], "pending");
+        assert!(item["url"].as_str().unwrap().starts_with("https://t.me/"));
+        assert_eq!(item["lastEvent"]["flags"]["ownerClaimed"], true);
+
+        decide("approve", None).await;
+        assert!(published().await);
+        assert!(queued().await.is_none());
+
+        report().await;
+        let item = queued()
+            .await
+            .expect("a reported link returns to the queue");
+        assert_eq!(item["status"], "live");
+        assert_eq!(item["openReports"], 1);
+        assert!(published().await, "a report alone hides nothing");
+
+        decide("approve", None).await;
+        assert!(queued().await.is_none(), "approving dismisses the reports");
+
+        report().await;
+        decide("request-changes", Some("Describe the group")).await;
+        assert!(!published().await, "a link needing changes is taken down");
+        let item = queued().await.expect("pending again");
+        assert_eq!(item["openReports"], 0);
+
+        decide("reject", Some("Scam")).await;
+        assert!(queued().await.is_none());
+        assert!(!published().await);
+
+        // Bookmarks and reports go with the link.
+        let (status, saved) = call(
+            &app,
+            Method::POST,
+            "/api/saved/create",
+            Some(&me.token),
+            Some(json!({ "kind": "link", "target_id": id })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{saved}");
+        let (_, counts) = call(
+            &app,
+            Method::GET,
+            "/api/saved/counts",
+            Some(&me.token),
+            None,
+        )
+        .await;
+        assert_eq!(counts["link"], 1);
+        report().await;
+        let (status, _) = call(
+            &app,
+            Method::DELETE,
+            &format!("/api/community-link/delete/{id}"),
+            Some(&me.token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (_, counts) = call(
+            &app,
+            Method::GET,
+            "/api/saved/counts",
+            Some(&me.token),
+            None,
+        )
+        .await;
+        assert_eq!(counts["link"], 0);
+        let left: i64 = crate::data::schema::reports::table
+            .filter(crate::data::schema::reports::target_id.eq(id.parse::<Uuid>().unwrap()))
+            .count()
+            .get_result(&mut pool.get().unwrap())
+            .unwrap();
+        assert_eq!(left, 0);
+    }
+
+    #[actix_web::test]
+    #[serial(jwt_env)]
     async fn test_ownership_moderation_fields_and_duplicates() {
         let pool = require_db!();
         let app = test_app!(pool);

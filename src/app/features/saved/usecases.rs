@@ -74,7 +74,7 @@ impl SavedUsecase {
 pub struct CreateSavedUsecaseInput {
     /// Owner (from the JWT).
     pub user_id: Uuid,
-    /// What is saved: `org`, `person`, `country` or `corridor`.
+    /// What is saved: `org`, `person`, `country`, `corridor` or `link`.
     pub kind: String,
     /// ID of the saved item (no FK — polymorphic). Each item can be saved once per user.
     pub target_id: Uuid,

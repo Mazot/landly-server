@@ -14,6 +14,8 @@ pub enum SavedKind {
     Person,
     Country,
     Corridor,
+    /// A community link.
+    Link,
 }
 
 impl SavedKind {
@@ -23,14 +25,16 @@ impl SavedKind {
             SavedKind::Person => "person",
             SavedKind::Country => "country",
             SavedKind::Corridor => "corridor",
+            SavedKind::Link => "link",
         }
     }
 
-    pub const ALL: [SavedKind; 4] = [
+    pub const ALL: [SavedKind; 5] = [
         SavedKind::Org,
         SavedKind::Person,
         SavedKind::Country,
         SavedKind::Corridor,
+        SavedKind::Link,
     ];
 }
 
@@ -43,6 +47,7 @@ impl TryFrom<&str> for SavedKind {
             "person" => Ok(SavedKind::Person),
             "country" => Ok(SavedKind::Country),
             "corridor" => Ok(SavedKind::Corridor),
+            "link" => Ok(SavedKind::Link),
             other => Err(AppError::UnprocessableEntity(
                 json!({ "error": format!("Unknown saved kind: {}", other) }),
             )),
@@ -57,7 +62,7 @@ pub struct SavedItem {
     pub id: Uuid,
     /// Owner (the authenticated user).
     pub user_id: Uuid,
-    /// What is saved: `org`, `person`, `country` or `corridor`.
+    /// What is saved: `org`, `person`, `country`, `corridor` or `link`.
     pub kind: String,
     /// ID of the saved item (no FK — polymorphic). Each item can be saved once per user.
     pub target_id: Uuid,
@@ -74,7 +79,7 @@ pub struct SavedItem {
 pub struct CreateSavedItem {
     /// Owner (the authenticated user).
     pub user_id: Uuid,
-    /// What is saved: `org`, `person`, `country` or `corridor`.
+    /// What is saved: `org`, `person`, `country`, `corridor` or `link`.
     pub kind: String,
     /// ID of the saved item (no FK — polymorphic). Each item can be saved once per user.
     pub target_id: Uuid,
@@ -168,13 +173,14 @@ mod tests {
         assert_eq!(SavedKind::Person.as_str(), "person");
         assert_eq!(SavedKind::Country.as_str(), "country");
         assert_eq!(SavedKind::Corridor.as_str(), "corridor");
+        assert_eq!(SavedKind::Link.as_str(), "link");
     }
 
     /// `ALL` drives the counts payload — a kind missing from it would silently
     /// stop being counted in the Saved tab badges.
     #[test]
     fn test_saved_kind_all_covers_every_variant() {
-        assert_eq!(SavedKind::ALL.len(), 4);
+        assert_eq!(SavedKind::ALL.len(), 5);
 
         for kind in SavedKind::ALL {
             assert!(SavedKind::try_from(kind.as_str()).is_ok());
