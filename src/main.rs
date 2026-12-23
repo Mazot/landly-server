@@ -53,6 +53,7 @@ pub fn build_openapi() -> utoipa::openapi::OpenApi {
     openapi.merge(app::features::saved::ApiDoc::openapi());
     openapi.merge(app::features::report::ApiDoc::openapi());
     openapi.merge(app::features::moderation::ApiDoc::openapi());
+    openapi.merge(app::features::community_link::ApiDoc::openapi());
 
     openapi
 }
@@ -87,6 +88,12 @@ pub(crate) fn configure_api(
     .configure(features::saved::config::configure_services)
     .configure(features::report::config::configure_services)
     .configure(features::moderation::config::configure_services)
+    .configure(
+        features::community_link::config::create_configure_services_closure(
+            limits.submit_ip.clone(),
+            limits.submit_user.clone(),
+        ),
+    )
     .configure(
         features::organisation::config::create_configure_services_closure(
             cache.clone(),

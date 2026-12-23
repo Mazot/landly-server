@@ -429,6 +429,18 @@ impl CacheKeys {
         "img:*".to_string()
     }
 
+    pub fn community_links_list(filters_hash: &str) -> String {
+        format!("link:list:{}", filters_hash)
+    }
+
+    pub fn community_link_facets(from: &uuid::Uuid, to: &uuid::Uuid) -> String {
+        format!("link:facets:{}:{}", from, to)
+    }
+
+    pub fn community_link_pattern() -> String {
+        "link:*".to_string()
+    }
+
     pub fn common_pattern() -> String {
         "common:*".to_string()
     }
@@ -684,6 +696,7 @@ mod tests {
             CacheKeys::corridor_pattern(),
             CacheKeys::person_pattern(),
             CacheKeys::common_pattern(),
+            CacheKeys::community_link_pattern(),
         ];
 
         for (i, a) in patterns.iter().enumerate() {

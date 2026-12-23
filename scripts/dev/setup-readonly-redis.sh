@@ -20,7 +20,7 @@ ENV_FILE="$ROOT/.env"
 REDIS_CONTAINER="${REDIS_CONTAINER:-landly_redis_cache}"
 REDIS_HOST_PORT="${REDIS_HOST_PORT:-6379}"
 # Keep in sync with the CacheKeys namespaces (test_feature_patterns_are_distinct).
-CACHE_NAMESPACES=('~org:*' '~cc:*' '~img:*' '~cor:*' '~per:*' '~common:*')
+CACHE_NAMESPACES=('~org:*' '~cc:*' '~img:*' '~cor:*' '~per:*' '~common:*' '~link:*')
 
 docker inspect -f '{{.State.Running}}' "$REDIS_CONTAINER" 2>/dev/null | grep -q true \
     || { echo "container $REDIS_CONTAINER is not running (docker start $REDIS_CONTAINER)"; exit 1; }

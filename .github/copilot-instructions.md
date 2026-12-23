@@ -14,7 +14,7 @@ HTTP → Authentication middleware → Controller → Usecase → Repository →
                                             Cache (Redis or NoOp) · Storage (S3/R2 or NoOp)
 ```
 
-Current features: `common`, `corridor`, `country_connection`, `healthcheck`, `images`,
+Current features: `common`, `community_link`, `corridor`, `country_connection`, `healthcheck`, `images`,
 `moderation`, `organisation`, `person`, `report`, `review`, `saved`, `user`.
 
 Each `src/app/features/<feature>/` has `config.rs` (routes), `controllers.rs` (thin,

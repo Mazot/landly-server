@@ -46,6 +46,8 @@ pub mod limits {
     pub const REVIEW_TOPIC: usize = 100;
     pub const REPORT_REASON: usize = 1000;
     pub const CHECKIN_TIP: usize = 300;
+    pub const LINK_NAME: usize = 128;
+    pub const LINK_DESCRIPTION: usize = 500;
     pub const SAVED_NOTE: usize = 1000;
     pub const SAVED_LIST_NAME: usize = 100;
 

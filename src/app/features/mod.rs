@@ -1,4 +1,5 @@
 pub mod common;
+pub mod community_link;
 pub mod corridor;
 pub mod country_connection;
 pub mod healthcheck;

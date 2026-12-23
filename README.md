@@ -414,6 +414,29 @@ GET    /api/saved/list?kind=
 GET    /api/saved/counts         # per-kind counters for the Saved tab
 ```
 
+### Community links (chats, channels, groups and bots)
+
+```http
+# Public: published links of one corridor. from_country_id and to_country_id are required;
+# q (name, description, handle), topic, city (that city + country-wide links),
+# platforms=telegram,whatsapp,facebook,viber, kinds=channel,chat,group,bot,
+# sort=recommended|newest, limit (default 20, max 100), offset
+GET    /api/community-link/list?from_country_id=&to_country_id=
+GET    /api/community-link/facets?from_country_id=&to_country_id=   # total, every topic with its count, cities
+GET    /api/community-link/fetch/{id}        # published links only
+GET    /api/community-link/mine              # auth; own links in every status, with moderationNote
+# auth; { from_country_id, to_country_id, url (link or @username), kind, name, topic,
+#   description?, city?, languages?, submitter_is_owner? }. Waits for moderation.
+#   Only https links of t.me, chat.whatsapp.com, whatsapp.com/channel, wa.me (bots),
+#   facebook.com and invite.viber.com; a corridor lists a community once
+#   (422, constraint community_links_url_corridor_key). Quota: 10 waiting, 20 a day
+#   (moderators exempt); rate limit shared with organisation/create.
+POST   /api/community-link/create
+PUT    /api/community-link/update/{id}       # creator or moderator; a creator edit of a live link → pending
+DELETE /api/community-link/delete/{id}       # creator or moderator
+PUT    /api/community-link/verify/{id}       # moderator; { verified }; not on their own link (admins can)
+```
+
 ### Community check-ins & Reports
 
 ```http
@@ -447,6 +470,9 @@ Every user has a role (`users.role`): `user` (default), `moderator`, or `admin`.
 | Recommend people, vouch, review, save, report, check in | — | ✓ | ✓ | ✓ |
 | Delete review | — | own only | any | any |
 | Moderation queue and decisions | — | — | ✓ | ✓ |
+| Add a community link (goes to moderation as `pending`) | — | ✓ | ✓ | ✓ |
+| Edit/delete a community link | — | own only | any | any |
+| Mark a community link's owner as confirmed | — | — | not own | any |
 | Manage system tables (organisation types, country connections) | — | — | — | ✓ |
 
 Violations return `401 Unauthorized` (no/invalid token) or `403 Forbidden` (insufficient role/ownership). Invalid input — including database constraint violations such as a duplicate email — is `422 Unprocessable Entity`, with a generic message and the constraint name but never raw database details.
@@ -455,7 +481,7 @@ Violations return `401 Unauthorized` (no/invalid token) or `403 Forbidden` (insu
 
 ### Core Tables
 
-- **chats** - Chat links (legacy table, no API yet)
+- **community_links** (+`link_topics`) - Chats, channels, groups and bots of a corridor: platform, kind, topic, city, moderation `status`, owner-confirmed mark
 - **users** - User accounts (email unique case-insensitively), authentication and profile (name, bio, city, home country, locale `en/ru/uk`, `here_as`, RBAC `role`, notification settings)
 - **user_providers** - OAuth provider linkages
 - **corridors** - User corridors (from country → to country, one default per user)

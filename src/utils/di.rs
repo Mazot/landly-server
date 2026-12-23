@@ -2,6 +2,10 @@ use super::{db::DbPool, redis::RedisPool};
 use crate::app::features::common::{
     presenters::CommonPresenterImpl, repositories::CommonRepositoryImpl, usecases::CommonUsecase,
 };
+use crate::app::features::community_link::{
+    presenters::CommunityLinkPresenterImpl, repositories::CommunityLinkRepositoryImpl,
+    usecases::CommunityLinkUsecase,
+};
 use crate::app::features::corridor::{
     presenters::CorridorPresenterImpl, repositories::CorridorRepositoryImpl,
     usecases::CorridorUsecase,
@@ -67,6 +71,7 @@ pub struct DiContainer {
     pub report_usecase: ReportUsecase,
     /// Business logic of the `moderation` feature.
     pub moderation_usecase: ModerationUsecase,
+    pub community_link_usecase: CommunityLinkUsecase,
     /// Shared cache: Redis when `REDIS_URL` is set, otherwise a no-op that never returns hits.
     pub redis_cache_service: TypedCache<Arc<dyn CacheService>>,
     /// Object storage: S3/R2/MinIO when the `S3_*` variables are set, otherwise a no-op that fails uploads/deletes.
@@ -178,6 +183,10 @@ impl DiContainer {
         let report_repo = ReportRepositoryImpl::new(pool.clone());
         let report_presenter = ReportPresenterImpl::new();
 
+        let community_link_repo =
+            CommunityLinkRepositoryImpl::new(pool.clone(), typed_cache_service.clone());
+        let community_link_presenter = CommunityLinkPresenterImpl::new();
+
         Self {
             redis_cache_service: typed_cache_service.clone(),
             storage_service: storage_service.clone(),
@@ -209,6 +218,10 @@ impl DiContainer {
             moderation_usecase: ModerationUsecase::new(
                 moderation_repo_arc.clone(),
                 Arc::new(moderation_presenter.clone()),
+            ),
+            community_link_usecase: CommunityLinkUsecase::new(
+                Arc::new(community_link_repo),
+                Arc::new(community_link_presenter),
             ),
             common_usecase: CommonUsecase::new(
                 Arc::new(common_repo.clone()),

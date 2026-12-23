@@ -1,0 +1,765 @@
+use super::{
+    entities::{
+        CommunityLink, LinkFilters, LinkKind, LinkPlatform, LinkSort, LinkStatus, NewCommunityLink,
+        UpdateCommunityLink,
+    },
+    presenters::CommunityLinkPresenter,
+    repositories::CommunityLinkRepository,
+    urls::{ParsedLink, parse_link},
+};
+use crate::error::AppError;
+use crate::utils::validation::{self as v, limits};
+use actix_web::HttpResponse;
+use serde_json::json;
+use std::sync::Arc;
+use uuid::Uuid;
+
+/// Non-moderators may have at most this many links waiting for moderation.
+const MAX_PENDING_PER_USER: i64 = 10;
+/// …and submit at most this many in a rolling 24 hours.
+const MAX_SUBMISSIONS_PER_DAY: i64 = 20;
+
+#[derive(Clone)]
+pub struct CommunityLinkUsecase {
+    link_repo: Arc<dyn CommunityLinkRepository>,
+    link_presenter: Arc<dyn CommunityLinkPresenter>,
+}
+
+pub struct ListLinksUsecaseInput {
+    pub from_country_id: Uuid,
+    pub to_country_id: Uuid,
+    pub q: Option<String>,
+    pub topic: Option<String>,
+    pub city: Option<String>,
+    pub platforms: Vec<String>,
+    pub kinds: Vec<String>,
+    pub sort: Option<String>,
+    pub limit: i64,
+    pub offset: i64,
+}
+
+pub struct CreateLinkUsecaseInput {
+    /// From the JWT.
+    pub caller_user_id: Uuid,
+    pub from_country_id: Uuid,
+    pub to_country_id: Uuid,
+    pub url: String,
+    pub kind: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub topic: String,
+    pub city: Option<String>,
+    pub languages: Vec<String>,
+    pub submitter_is_owner: bool,
+}
+
+/// Absent fields stay as they are; blank `description` / `city` clear them.
+#[derive(Default)]
+pub struct UpdateLinkUsecaseInput {
+    pub url: Option<String>,
+    pub kind: Option<String>,
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub topic: Option<String>,
+    pub city: Option<String>,
+    pub languages: Option<Vec<String>>,
+}
+
+enum ManagedBy {
+    Moderator,
+    Creator,
+}
+
+fn unprocessable(message: impl Into<String>) -> AppError {
+    AppError::UnprocessableEntity(json!({ "error": message.into() }))
+}
+
+/// Trimmed; `None` when nothing is left.
+fn non_blank(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
+}
+
+fn required_name(value: &str) -> Result<String, AppError> {
+    v::required_max_chars("name", value, limits::LINK_NAME)?;
+    non_blank(Some(value)).ok_or_else(|| unprocessable("name is required"))
+}
+
+fn ensure_kind_fits(link: &ParsedLink, kind: LinkKind) -> Result<(), AppError> {
+    if link.kinds.contains(&kind) {
+        return Ok(());
+    }
+    let allowed: Vec<&str> = link.kinds.iter().map(|k| k.as_str()).collect();
+    Err(unprocessable(format!(
+        "kind of this link must be one of: {}",
+        allowed.join(", ")
+    )))
+}
+
+fn validate_texts(
+    url: Option<&str>,
+    description: Option<&str>,
+    city: Option<&str>,
+    languages: Option<&[String]>,
+) -> Result<(), AppError> {
+    v::max_chars("url", url, limits::URL)?;
+    v::max_chars("description", description, limits::LINK_DESCRIPTION)?;
+    v::max_chars("city", city, limits::CITY)?;
+    v::tag_list("languages", languages, limits::TAGS_PER_LIST, limits::TAG)
+}
+
+impl CommunityLinkUsecase {
+    pub fn new(
+        link_repo: Arc<dyn CommunityLinkRepository>,
+        link_presenter: Arc<dyn CommunityLinkPresenter>,
+    ) -> Self {
+        Self {
+            link_repo,
+            link_presenter,
+        }
+    }
+
+    pub fn list_links(&self, input: ListLinksUsecaseInput) -> Result<HttpResponse, AppError> {
+        v::max_chars("q", input.q.as_deref(), limits::FILTER)?;
+        v::max_chars("topic", input.topic.as_deref(), limits::FILTER)?;
+        v::max_chars("city", input.city.as_deref(), limits::FILTER)?;
+        v::max_items(
+            "platforms",
+            Some(&input.platforms),
+            limits::FILTER_LIST_ITEMS,
+        )?;
+        v::max_items("kinds", Some(&input.kinds), limits::FILTER_LIST_ITEMS)?;
+
+        let platforms = input
+            .platforms
+            .iter()
+            .map(|p| LinkPlatform::try_from(p.as_str()))
+            .collect::<Result<Vec<_>, _>>()?;
+        let kinds = input
+            .kinds
+            .iter()
+            .map(|k| LinkKind::try_from(k.as_str()))
+            .collect::<Result<Vec<_>, _>>()?;
+        let sort = input
+            .sort
+            .as_deref()
+            .map(LinkSort::try_from)
+            .transpose()?
+            .unwrap_or_default();
+
+        let links = self.link_repo.list(LinkFilters {
+            from_country_id: input.from_country_id,
+            to_country_id: input.to_country_id,
+            q: non_blank(input.q.as_deref()),
+            topic: non_blank(input.topic.as_deref()),
+            city: non_blank(input.city.as_deref()),
+            platforms,
+            kinds,
+            sort,
+            limit: input.limit,
+            offset: input.offset,
+        })?;
+
+        Ok(self.link_presenter.to_multi_json(links))
+    }
+
+    pub fn fetch_facets(
+        &self,
+        from_country_id: Uuid,
+        to_country_id: Uuid,
+    ) -> Result<HttpResponse, AppError> {
+        let facets = self.link_repo.facets(from_country_id, to_country_id)?;
+
+        Ok(self.link_presenter.to_facets_json(facets))
+    }
+
+    /// Published links only; anything else is "not found" to the public.
+    pub fn fetch_link(&self, id: Uuid) -> Result<HttpResponse, AppError> {
+        let link = self.link_repo.fetch(id)?;
+        if link.status != LinkStatus::Live.as_str() {
+            return Err(AppError::NotFound(json!({ "error": "Link not found" })));
+        }
+
+        Ok(self.link_presenter.to_single_json(link))
+    }
+
+    pub fn fetch_my_links(
+        &self,
+        caller_user_id: Uuid,
+        limit: i64,
+        offset: i64,
+    ) -> Result<HttpResponse, AppError> {
+        let links = self
+            .link_repo
+            .list_created_by(caller_user_id, limit, offset)?;
+
+        Ok(self.link_presenter.to_own_multi_json(links))
+    }
+
+    fn ensure_submission_quota(&self, user_id: Uuid) -> Result<(), AppError> {
+        if self.link_repo.fetch_user_role(user_id)?.is_moderator() {
+            return Ok(());
+        }
+
+        let pending = self.link_repo.count_pending_created_by(user_id)?;
+        if pending >= MAX_PENDING_PER_USER {
+            return Err(AppError::TooManyRequests(json!({
+                "error": format!(
+                    "You already have {pending} links waiting for moderation; \
+                     please wait until they are reviewed"
+                )
+            })));
+        }
+
+        let since = chrono::Utc::now().naive_utc() - chrono::Duration::hours(24);
+        if self.link_repo.count_created_since(user_id, since)? >= MAX_SUBMISSIONS_PER_DAY {
+            return Err(AppError::TooManyRequests(json!({
+                "error": format!(
+                    "You can submit at most {MAX_SUBMISSIONS_PER_DAY} links per day; \
+                     please try again tomorrow"
+                )
+            })));
+        }
+
+        Ok(())
+    }
+
+    /// A new link waits for moderation before anyone else sees it.
+    pub fn create_link(&self, input: CreateLinkUsecaseInput) -> Result<HttpResponse, AppError> {
+        validate_texts(
+            Some(&input.url),
+            input.description.as_deref(),
+            input.city.as_deref(),
+            Some(&input.languages),
+        )?;
+        let name = required_name(&input.name)?;
+        v::max_chars("topic", Some(&input.topic), limits::FILTER)?;
+        if input.from_country_id == input.to_country_id {
+            return Err(unprocessable(
+                "from_country_id and to_country_id must differ",
+            ));
+        }
+        let kind = LinkKind::try_from(input.kind.as_str())?;
+        let parsed = parse_link(&input.url)?;
+        ensure_kind_fits(&parsed, kind)?;
+        self.ensure_submission_quota(input.caller_user_id)?;
+
+        let link = self.link_repo.create(NewCommunityLink {
+            from_country_id: input.from_country_id,
+            to_country_id: input.to_country_id,
+            platform: parsed.platform.as_str().to_string(),
+            kind: kind.as_str().to_string(),
+            url: parsed.url,
+            url_key: parsed.url_key,
+            handle: parsed.handle,
+            name,
+            description: non_blank(input.description.as_deref()),
+            topic: input.topic,
+            city: non_blank(input.city.as_deref()),
+            languages: input.languages,
+            members_count: None,
+            metadata_refreshed_at: None,
+            submitter_is_owner: input.submitter_is_owner,
+            status: LinkStatus::Pending.as_str().to_string(),
+            created_by: input.caller_user_id,
+        })?;
+
+        Ok(self.link_presenter.to_own_json(link))
+    }
+
+    fn ensure_can_manage(
+        &self,
+        link: &CommunityLink,
+        caller_user_id: Uuid,
+    ) -> Result<ManagedBy, AppError> {
+        if self
+            .link_repo
+            .fetch_user_role(caller_user_id)?
+            .is_moderator()
+        {
+            return Ok(ManagedBy::Moderator);
+        }
+        if link.created_by == Some(caller_user_id) {
+            return Ok(ManagedBy::Creator);
+        }
+
+        Err(AppError::Forbidden(json!({
+            "error": "Only the creator or a moderator can modify this link"
+        })))
+    }
+
+    /// The creator's edit of a published link sends it back to moderation.
+    pub fn update_link(
+        &self,
+        id: Uuid,
+        caller_user_id: Uuid,
+        input: UpdateLinkUsecaseInput,
+    ) -> Result<HttpResponse, AppError> {
+        let existing = self.link_repo.fetch(id)?;
+        let managed_by = self.ensure_can_manage(&existing, caller_user_id)?;
+
+        validate_texts(
+            input.url.as_deref(),
+            input.description.as_deref(),
+            input.city.as_deref(),
+            input.languages.as_deref(),
+        )?;
+        let name = input.name.as_deref().map(required_name).transpose()?;
+        v::max_chars("topic", input.topic.as_deref(), limits::FILTER)?;
+
+        let mut changes = UpdateCommunityLink {
+            name,
+            description: input.description.as_deref().map(|d| non_blank(Some(d))),
+            topic: input.topic,
+            city: input.city.as_deref().map(|c| non_blank(Some(c))),
+            languages: input.languages,
+            updated_at: Some(chrono::Utc::now().naive_utc()),
+            ..Default::default()
+        };
+
+        if input.url.is_some() || input.kind.is_some() {
+            let parsed = parse_link(input.url.as_deref().unwrap_or(&existing.url))?;
+            let kind = LinkKind::try_from(input.kind.as_deref().unwrap_or(&existing.kind))?;
+            ensure_kind_fits(&parsed, kind)?;
+            changes.kind = Some(kind.as_str().to_string());
+
+            // Another community: nothing confirmed about the old one carries over.
+            if parsed.url_key != existing.url_key {
+                changes.verified = Some(false);
+                changes.members_count = Some(None);
+                changes.metadata_refreshed_at = Some(None);
+            }
+            changes.platform = Some(parsed.platform.as_str().to_string());
+            changes.url = Some(parsed.url);
+            changes.url_key = Some(parsed.url_key);
+            changes.handle = Some(parsed.handle);
+        }
+
+        if matches!(managed_by, ManagedBy::Creator) {
+            if existing.status == LinkStatus::Live.as_str() {
+                changes.status = Some(LinkStatus::Pending.as_str().to_string());
+                changes.moderation_note = Some(None);
+            } else if existing.status == LinkStatus::Pending.as_str()
+                && existing.moderation_note.is_some()
+            {
+                changes.moderation_note = Some(None);
+            }
+        }
+
+        let link = self.link_repo.update(id, changes)?;
+
+        Ok(self.link_presenter.to_own_json(link))
+    }
+
+    pub fn delete_link(&self, id: Uuid, caller_user_id: Uuid) -> Result<HttpResponse, AppError> {
+        let existing = self.link_repo.fetch(id)?;
+        self.ensure_can_manage(&existing, caller_user_id)?;
+        self.link_repo.delete(id)?;
+
+        Ok(self.link_presenter.to_http_res())
+    }
+
+    /// "Owner confirmed" mark: moderators only, and not on their own link
+    /// (admins are exempt, as for approval).
+    pub fn set_verified(
+        &self,
+        id: Uuid,
+        caller_user_id: Uuid,
+        verified: bool,
+    ) -> Result<HttpResponse, AppError> {
+        let role = self.link_repo.fetch_user_role(caller_user_id)?;
+        if !role.is_moderator() {
+            return Err(AppError::Forbidden(
+                json!({ "error": "Moderator role required" }),
+            ));
+        }
+        let existing = self.link_repo.fetch(id)?;
+        if verified && !role.is_admin() && existing.created_by == Some(caller_user_id) {
+            return Err(AppError::Forbidden(json!({
+                "error": "You cannot verify your own link; another moderator must"
+            })));
+        }
+
+        let link = self.link_repo.update(
+            id,
+            UpdateCommunityLink {
+                verified: Some(verified),
+                ..Default::default()
+            },
+        )?;
+
+        Ok(self.link_presenter.to_own_json(link))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::features::community_link::entities::LinkFacets;
+    use crate::app::features::community_link::presenters::CommunityLinkPresenterImpl;
+    use crate::app::features::user::entities::UserRole;
+    use chrono::NaiveDateTime;
+    use std::sync::Mutex;
+
+    /// Records what reached the repository so rejected calls can be proven not
+    /// to write.
+    #[derive(Default)]
+    struct StubRepo {
+        role: Option<UserRole>,
+        existing: Option<CommunityLink>,
+        pending: i64,
+        today: i64,
+        created: Mutex<Vec<NewCommunityLink>>,
+        updated: Mutex<Vec<UpdateCommunityLink>>,
+        deleted: Mutex<Vec<Uuid>>,
+    }
+
+    fn link(created_by: Uuid, status: &str) -> CommunityLink {
+        let now = chrono::Utc::now().naive_utc();
+        CommunityLink {
+            id: Uuid::new_v4(),
+            from_country_id: Uuid::new_v4(),
+            to_country_id: Uuid::new_v4(),
+            platform: "telegram".to_string(),
+            kind: "chat".to_string(),
+            url: "https://t.me/berlin_chat".to_string(),
+            url_key: "telegram:berlin_chat".to_string(),
+            handle: Some("@berlin_chat".to_string()),
+            name: "Berlin chat".to_string(),
+            description: None,
+            topic: "newcomers".to_string(),
+            city: None,
+            languages: vec![],
+            members_count: Some(100),
+            metadata_refreshed_at: Some(now),
+            verified: true,
+            submitter_is_owner: false,
+            status: status.to_string(),
+            moderation_note: None,
+            created_by: Some(created_by),
+            published_at: None,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    impl CommunityLinkRepository for StubRepo {
+        fn list(&self, _filters: LinkFilters) -> Result<Vec<CommunityLink>, AppError> {
+            Ok(vec![])
+        }
+
+        fn facets(&self, _from: Uuid, _to: Uuid) -> Result<LinkFacets, AppError> {
+            Ok(LinkFacets::default())
+        }
+
+        fn fetch(&self, _id: Uuid) -> Result<CommunityLink, AppError> {
+            self.existing
+                .clone()
+                .ok_or_else(|| AppError::NotFound(json!({ "error": "no link" })))
+        }
+
+        fn list_created_by(
+            &self,
+            _user_id: Uuid,
+            _limit: i64,
+            _offset: i64,
+        ) -> Result<Vec<CommunityLink>, AppError> {
+            Ok(vec![])
+        }
+
+        fn create(&self, record: NewCommunityLink) -> Result<CommunityLink, AppError> {
+            self.created.lock().unwrap().push(record.clone());
+            Ok(link(record.created_by, &record.status))
+        }
+
+        fn update(
+            &self,
+            _id: Uuid,
+            changes: UpdateCommunityLink,
+        ) -> Result<CommunityLink, AppError> {
+            self.updated.lock().unwrap().push(changes);
+            self.fetch(_id)
+        }
+
+        fn delete(&self, id: Uuid) -> Result<(), AppError> {
+            self.deleted.lock().unwrap().push(id);
+            Ok(())
+        }
+
+        fn count_pending_created_by(&self, _user_id: Uuid) -> Result<i64, AppError> {
+            Ok(self.pending)
+        }
+
+        fn count_created_since(
+            &self,
+            _user_id: Uuid,
+            _since: NaiveDateTime,
+        ) -> Result<i64, AppError> {
+            Ok(self.today)
+        }
+
+        fn fetch_user_role(&self, _user_id: Uuid) -> Result<UserRole, AppError> {
+            Ok(self.role.unwrap_or(UserRole::User))
+        }
+    }
+
+    fn usecase(repo: StubRepo) -> (CommunityLinkUsecase, Arc<StubRepo>) {
+        let repo = Arc::new(repo);
+        let usecase =
+            CommunityLinkUsecase::new(repo.clone(), Arc::new(CommunityLinkPresenterImpl::new()));
+
+        (usecase, repo)
+    }
+
+    fn input(url: &str, kind: &str) -> CreateLinkUsecaseInput {
+        CreateLinkUsecaseInput {
+            caller_user_id: Uuid::new_v4(),
+            from_country_id: Uuid::new_v4(),
+            to_country_id: Uuid::new_v4(),
+            url: url.to_string(),
+            kind: kind.to_string(),
+            name: "  Kita Berlin ".to_string(),
+            description: Some("   ".to_string()),
+            topic: "kids".to_string(),
+            city: Some(" Berlin ".to_string()),
+            languages: vec!["Russian".to_string()],
+            submitter_is_owner: true,
+        }
+    }
+
+    #[test]
+    fn test_create_stores_a_pending_link_built_from_the_parsed_url() {
+        let (usecase, repo) = usecase(StubRepo::default());
+
+        usecase
+            .create_link(input("t.me/Kita_Berlin", "chat"))
+            .unwrap();
+
+        let created = repo.created.lock().unwrap()[0].clone();
+        assert_eq!(created.status, "pending");
+        assert_eq!(created.platform, "telegram");
+        assert_eq!(created.url, "https://t.me/Kita_Berlin");
+        assert_eq!(created.url_key, "telegram:kita_berlin");
+        assert_eq!(created.handle.as_deref(), Some("@Kita_Berlin"));
+        assert_eq!(created.name, "Kita Berlin");
+        assert_eq!(created.description, None, "a blank text is no text");
+        assert_eq!(created.city.as_deref(), Some("Berlin"));
+        assert!(created.submitter_is_owner);
+    }
+
+    #[test]
+    fn test_invalid_submissions_never_reach_the_repository() {
+        let (usecase, repo) = usecase(StubRepo::default());
+        let same = Uuid::new_v4();
+        let mut bad = vec![
+            input("https://evil.example/chat", "chat"),
+            input("@kita_berlin", "bot"),
+            input("@kita_bot", "chat"),
+            input("@kita_berlin", "forum"),
+        ];
+        let mut blank_name = input("@kita_berlin", "chat");
+        blank_name.name = "  ".to_string();
+        let mut long_text = input("@kita_berlin", "chat");
+        long_text.description = Some("x".repeat(limits::LINK_DESCRIPTION + 1));
+        let mut one_country = input("@kita_berlin", "chat");
+        one_country.from_country_id = same;
+        one_country.to_country_id = same;
+        bad.extend([blank_name, long_text, one_country]);
+
+        for input in bad {
+            assert!(matches!(
+                usecase.create_link(input),
+                Err(AppError::UnprocessableEntity(_))
+            ));
+        }
+        assert!(repo.created.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_quota_applies_to_users_but_not_moderators() {
+        for (pending, today) in [(MAX_PENDING_PER_USER, 0), (0, MAX_SUBMISSIONS_PER_DAY)] {
+            let (users, repo) = usecase(StubRepo {
+                pending,
+                today,
+                ..Default::default()
+            });
+            assert!(matches!(
+                users.create_link(input("@kita_berlin", "chat")),
+                Err(AppError::TooManyRequests(_))
+            ));
+            assert!(repo.created.lock().unwrap().is_empty());
+
+            let (moderators, _) = usecase(StubRepo {
+                role: Some(UserRole::Moderator),
+                pending,
+                today,
+                ..Default::default()
+            });
+            assert!(
+                moderators
+                    .create_link(input("@kita_berlin", "chat"))
+                    .is_ok()
+            );
+        }
+    }
+
+    #[test]
+    fn test_only_the_creator_or_a_moderator_edits_or_deletes() {
+        let owner = Uuid::new_v4();
+        let (usecase, repo) = usecase(StubRepo {
+            existing: Some(link(owner, "live")),
+            ..Default::default()
+        });
+
+        assert!(matches!(
+            usecase.update_link(Uuid::new_v4(), Uuid::new_v4(), Default::default()),
+            Err(AppError::Forbidden(_))
+        ));
+        assert!(matches!(
+            usecase.delete_link(Uuid::new_v4(), Uuid::new_v4()),
+            Err(AppError::Forbidden(_))
+        ));
+        assert!(repo.updated.lock().unwrap().is_empty());
+        assert!(repo.deleted.lock().unwrap().is_empty());
+
+        assert!(usecase.delete_link(Uuid::new_v4(), owner).is_ok());
+    }
+
+    #[test]
+    fn test_creator_edit_of_a_live_link_returns_it_to_moderation() {
+        let owner = Uuid::new_v4();
+        let (by_owner, repo) = usecase(StubRepo {
+            existing: Some(link(owner, "live")),
+            ..Default::default()
+        });
+        by_owner
+            .update_link(Uuid::new_v4(), owner, Default::default())
+            .unwrap();
+        assert_eq!(
+            repo.updated.lock().unwrap()[0].status.as_deref(),
+            Some("pending")
+        );
+
+        let (by_moderator, repo) = usecase(StubRepo {
+            role: Some(UserRole::Moderator),
+            existing: Some(link(owner, "live")),
+            ..Default::default()
+        });
+        by_moderator
+            .update_link(Uuid::new_v4(), Uuid::new_v4(), Default::default())
+            .unwrap();
+        assert_eq!(repo.updated.lock().unwrap()[0].status, None);
+    }
+
+    #[test]
+    fn test_pointing_a_link_elsewhere_drops_what_was_confirmed() {
+        let owner = Uuid::new_v4();
+        let (usecase, repo) = usecase(StubRepo {
+            existing: Some(link(owner, "pending")),
+            ..Default::default()
+        });
+        let change = |url: &str| UpdateLinkUsecaseInput {
+            url: Some(url.to_string()),
+            ..Default::default()
+        };
+
+        usecase
+            .update_link(Uuid::new_v4(), owner, change("@Berlin_Chat"))
+            .unwrap();
+        usecase
+            .update_link(Uuid::new_v4(), owner, change("@other_chat"))
+            .unwrap();
+
+        let updated = repo.updated.lock().unwrap();
+        assert_eq!(
+            updated[0].verified, None,
+            "same community, another spelling"
+        );
+        assert_eq!(updated[1].verified, Some(false));
+        assert_eq!(updated[1].members_count, Some(None));
+    }
+
+    #[test]
+    fn test_clearing_city_and_description() {
+        let owner = Uuid::new_v4();
+        let (usecase, repo) = usecase(StubRepo {
+            existing: Some(link(owner, "pending")),
+            ..Default::default()
+        });
+
+        usecase
+            .update_link(
+                Uuid::new_v4(),
+                owner,
+                UpdateLinkUsecaseInput {
+                    city: Some("".to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let updated = repo.updated.lock().unwrap();
+        assert_eq!(updated[0].city, Some(None));
+        assert_eq!(updated[0].description, None, "untouched");
+    }
+
+    #[test]
+    fn test_verifying_is_for_moderators_and_never_their_own_link() {
+        let author = Uuid::new_v4();
+        let with = |role| {
+            usecase(StubRepo {
+                role: Some(role),
+                existing: Some(link(author, "live")),
+                ..Default::default()
+            })
+        };
+
+        for (role, caller) in [(UserRole::User, author), (UserRole::Moderator, author)] {
+            let (usecase, repo) = with(role);
+            assert!(matches!(
+                usecase.set_verified(Uuid::new_v4(), caller, true),
+                Err(AppError::Forbidden(_))
+            ));
+            assert!(repo.updated.lock().unwrap().is_empty());
+        }
+
+        let (usecase, _) = with(UserRole::Moderator);
+        assert!(
+            usecase
+                .set_verified(Uuid::new_v4(), Uuid::new_v4(), true)
+                .is_ok()
+        );
+        let (usecase, _) = with(UserRole::Admin);
+        assert!(usecase.set_verified(Uuid::new_v4(), author, true).is_ok());
+    }
+
+    #[test]
+    fn test_unpublished_links_are_not_found_and_bad_filters_refused() {
+        let (usecase, _) = usecase(StubRepo {
+            existing: Some(link(Uuid::new_v4(), "pending")),
+            ..Default::default()
+        });
+        assert!(matches!(
+            usecase.fetch_link(Uuid::new_v4()),
+            Err(AppError::NotFound(_))
+        ));
+
+        let filters = |platforms: &[&str], sort: Option<&str>| ListLinksUsecaseInput {
+            from_country_id: Uuid::new_v4(),
+            to_country_id: Uuid::new_v4(),
+            q: None,
+            topic: None,
+            city: None,
+            platforms: platforms.iter().map(|p| p.to_string()).collect(),
+            kinds: vec![],
+            sort: sort.map(str::to_string),
+            limit: 20,
+            offset: 0,
+        };
+        assert!(usecase.list_links(filters(&["telegram"], None)).is_ok());
+        assert!(usecase.list_links(filters(&["signal"], None)).is_err());
+        assert!(usecase.list_links(filters(&[], Some("random"))).is_err());
+    }
+}

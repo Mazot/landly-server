@@ -1,0 +1,550 @@
+use super::{
+    requests::{
+        CreateLinkRequest, LinkFacetsQueryRequest, ListLinksQueryRequest, MyLinksQueryRequest,
+        UpdateLinkRequest, VerifyLinkRequest,
+    },
+    usecases::{CreateLinkUsecaseInput, ListLinksUsecaseInput, UpdateLinkUsecaseInput},
+};
+use crate::app::drivers::middlewares::state::AppState;
+use crate::error::AppError;
+use actix_web::{
+    HttpMessage, HttpRequest, HttpResponse,
+    web::{Data, Json, Path, Query},
+};
+use serde_json::json;
+use uuid::Uuid;
+
+/// Extracts the authenticated user id inserted by the auth middleware.
+fn caller_user_id(req: &HttpRequest) -> Result<Uuid, AppError> {
+    req.extensions()
+        .get::<Uuid>()
+        .copied()
+        .ok_or_else(|| AppError::Unauthorized(json!({ "error": "Missing authenticated user" })))
+}
+
+/// Splits a comma-separated query value, dropping empty chunks.
+fn parse_csv(value: &Option<String>) -> Vec<String> {
+    value
+        .as_deref()
+        .unwrap_or_default()
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn page(limit: Option<i64>, offset: Option<i64>) -> (i64, i64) {
+    (
+        limit.unwrap_or(20).clamp(0, 100),
+        offset.unwrap_or(0).max(0),
+    )
+}
+
+// [authorship] AI-generated (Claude) — the whole community_link feature is new.
+#[utoipa::path(
+    get,
+    path = "/community-link/list",
+    context_path = "/api",
+    params(ListLinksQueryRequest),
+    responses(
+        (status = 200, description = "Published links of the corridor", body = super::presenters::MultipleCommunityLinksResponse),
+        (status = 422, description = "Unknown platform, kind or sort", body = AppError),
+        (status = 500, description = "Internal server error", body = AppError)
+    ),
+    tag = "Community link"
+)]
+pub async fn list_links(
+    state: Data<AppState>,
+    query: Query<ListLinksQueryRequest>,
+) -> Result<HttpResponse, AppError> {
+    let (limit, offset) = page(query.limit, query.offset);
+
+    state
+        .di_container
+        .community_link_usecase
+        .list_links(ListLinksUsecaseInput {
+            from_country_id: query.from_country_id,
+            to_country_id: query.to_country_id,
+            q: query.q.clone(),
+            topic: query.topic.clone(),
+            city: query.city.clone(),
+            platforms: parse_csv(&query.platforms),
+            kinds: parse_csv(&query.kinds),
+            sort: query.sort.clone(),
+            limit,
+            offset,
+        })
+}
+
+// [authorship] AI-generated (Claude).
+#[utoipa::path(
+    get,
+    path = "/community-link/facets",
+    context_path = "/api",
+    params(LinkFacetsQueryRequest),
+    responses(
+        (status = 200, description = "Counters of the corridor's published links by topic and city", body = super::presenters::LinkFacetsContent),
+        (status = 500, description = "Internal server error", body = AppError)
+    ),
+    tag = "Community link"
+)]
+pub async fn fetch_link_facets(
+    state: Data<AppState>,
+    query: Query<LinkFacetsQueryRequest>,
+) -> Result<HttpResponse, AppError> {
+    state
+        .di_container
+        .community_link_usecase
+        .fetch_facets(query.from_country_id, query.to_country_id)
+}
+
+// [authorship] AI-generated (Claude).
+#[utoipa::path(
+    get,
+    path = "/community-link/fetch/{id}",
+    context_path = "/api",
+    params(("id" = Uuid, Path, description = "Link ID")),
+    responses(
+        (status = 200, description = "A published link", body = super::presenters::CommunityLinkContent),
+        (status = 404, description = "No published link with this ID", body = AppError),
+        (status = 500, description = "Internal server error", body = AppError)
+    ),
+    tag = "Community link"
+)]
+pub async fn fetch_link(state: Data<AppState>, id: Path<Uuid>) -> Result<HttpResponse, AppError> {
+    state
+        .di_container
+        .community_link_usecase
+        .fetch_link(id.into_inner())
+}
+
+// [authorship] AI-generated (Claude).
+#[utoipa::path(
+    get,
+    path = "/community-link/mine",
+    context_path = "/api",
+    params(MyLinksQueryRequest),
+    responses(
+        (status = 200, description = "The caller's links in every status, newest first, with the moderator's note", body = super::presenters::MyCommunityLinksResponse),
+        (status = 401, description = "Unauthorized", body = AppError),
+        (status = 500, description = "Internal server error", body = AppError)
+    ),
+    tag = "Community link"
+)]
+pub async fn list_my_links(
+    req: HttpRequest,
+    state: Data<AppState>,
+    query: Query<MyLinksQueryRequest>,
+) -> Result<HttpResponse, AppError> {
+    let caller = caller_user_id(&req)?;
+    let (limit, offset) = page(query.limit, query.offset);
+
+    state
+        .di_container
+        .community_link_usecase
+        .fetch_my_links(caller, limit, offset)
+}
+
+// [authorship] AI-generated (Claude).
+#[utoipa::path(
+    post,
+    path = "/community-link/create",
+    context_path = "/api",
+    request_body = CreateLinkRequest,
+    responses(
+        (status = 200, description = "Submitted; waits for moderation as `pending`", body = super::presenters::MyCommunityLinkContent),
+        (status = 401, description = "Unauthorized", body = AppError),
+        (status = 422, description = "Invalid input, unsupported link or topic, or the corridor already lists it (constraint community_links_url_corridor_key)", body = AppError),
+        (status = 429, description = "Rate limit or submission quota exceeded: at most 10 links waiting for moderation and 20 submissions per day for regular users", body = AppError),
+        (status = 500, description = "Internal server error", body = AppError)
+    ),
+    tag = "Community link"
+)]
+pub async fn create_link(
+    req: HttpRequest,
+    state: Data<AppState>,
+    form: Json<CreateLinkRequest>,
+) -> Result<HttpResponse, AppError> {
+    let caller = caller_user_id(&req)?;
+    let form = form.into_inner();
+
+    state
+        .di_container
+        .community_link_usecase
+        .create_link(CreateLinkUsecaseInput {
+            caller_user_id: caller,
+            from_country_id: form.from_country_id,
+            to_country_id: form.to_country_id,
+            url: form.url,
+            kind: form.kind,
+            name: form.name,
+            description: form.description,
+            topic: form.topic,
+            city: form.city,
+            languages: form.languages.unwrap_or_default(),
+            submitter_is_owner: form.submitter_is_owner.unwrap_or(false),
+        })
+}
+
+// [authorship] AI-generated (Claude).
+#[utoipa::path(
+    put,
+    path = "/community-link/update/{id}",
+    context_path = "/api",
+    params(("id" = Uuid, Path, description = "Link ID")),
+    request_body = UpdateLinkRequest,
+    responses(
+        (status = 200, description = "Updated; a creator edit of a published link sends it back to `pending`", body = super::presenters::MyCommunityLinkContent),
+        (status = 401, description = "Unauthorized", body = AppError),
+        (status = 403, description = "Forbidden (creator or moderator)", body = AppError),
+        (status = 404, description = "Not found", body = AppError),
+        (status = 422, description = "Invalid input", body = AppError),
+        (status = 500, description = "Internal server error", body = AppError)
+    ),
+    tag = "Community link"
+)]
+pub async fn update_link(
+    req: HttpRequest,
+    state: Data<AppState>,
+    id: Path<Uuid>,
+    form: Json<UpdateLinkRequest>,
+) -> Result<HttpResponse, AppError> {
+    let caller = caller_user_id(&req)?;
+    let form = form.into_inner();
+
+    state.di_container.community_link_usecase.update_link(
+        id.into_inner(),
+        caller,
+        UpdateLinkUsecaseInput {
+            url: form.url,
+            kind: form.kind,
+            name: form.name,
+            description: form.description,
+            topic: form.topic,
+            city: form.city,
+            languages: form.languages,
+        },
+    )
+}
+
+// [authorship] AI-generated (Claude).
+#[utoipa::path(
+    delete,
+    path = "/community-link/delete/{id}",
+    context_path = "/api",
+    params(("id" = Uuid, Path, description = "Link ID")),
+    responses(
+        (status = 200, description = "Deleted"),
+        (status = 401, description = "Unauthorized", body = AppError),
+        (status = 403, description = "Forbidden (creator or moderator)", body = AppError),
+        (status = 404, description = "Not found", body = AppError),
+        (status = 500, description = "Internal server error", body = AppError)
+    ),
+    tag = "Community link"
+)]
+pub async fn delete_link(
+    req: HttpRequest,
+    state: Data<AppState>,
+    id: Path<Uuid>,
+) -> Result<HttpResponse, AppError> {
+    let caller = caller_user_id(&req)?;
+
+    state
+        .di_container
+        .community_link_usecase
+        .delete_link(id.into_inner(), caller)
+}
+
+// [authorship] AI-generated (Claude).
+#[utoipa::path(
+    put,
+    path = "/community-link/verify/{id}",
+    context_path = "/api",
+    params(("id" = Uuid, Path, description = "Link ID")),
+    request_body = VerifyLinkRequest,
+    responses(
+        (status = 200, description = "Owner-confirmed mark set or removed", body = super::presenters::MyCommunityLinkContent),
+        (status = 401, description = "Unauthorized", body = AppError),
+        (status = 403, description = "Moderator only, and not on their own link", body = AppError),
+        (status = 404, description = "Not found", body = AppError),
+        (status = 500, description = "Internal server error", body = AppError)
+    ),
+    tag = "Community link"
+)]
+pub async fn verify_link(
+    req: HttpRequest,
+    state: Data<AppState>,
+    id: Path<Uuid>,
+    form: Json<VerifyLinkRequest>,
+) -> Result<HttpResponse, AppError> {
+    let caller = caller_user_id(&req)?;
+
+    state
+        .di_container
+        .community_link_usecase
+        .set_verified(id.into_inner(), caller, form.verified)
+}
+
+/// DB-backed HTTP tests (skipped without TEST_DATABASE_URL, see test_support).
+#[cfg(test)]
+mod http_tests {
+    use crate::data::schema::community_links;
+    use crate::test_support::{self as ts, TestUser, call, require_db, test_app};
+    use crate::utils::db::DbPool;
+    use actix_web::http::{Method, StatusCode};
+    use diesel::prelude::*;
+    use serde_json::{Value, json};
+    use serial_test::serial;
+    use uuid::Uuid;
+
+    /// A fresh corridor, so the test sees only its own links.
+    fn corridor(pool: &DbPool) -> (Uuid, Uuid) {
+        (ts::country(pool).id, ts::country(pool).id)
+    }
+
+    fn body(corridor: (Uuid, Uuid), extra: Value) -> Value {
+        let mut body = json!({
+            "from_country_id": corridor.0,
+            "to_country_id": corridor.1,
+            "url": format!("@c_{}", ts::unique()),
+            "kind": "chat",
+            "name": "Newcomers",
+            "topic": "newcomers",
+        });
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        body
+    }
+
+    fn publish(pool: &DbPool, id: &str) {
+        diesel::update(community_links::table.find(id.parse::<Uuid>().unwrap()))
+            .set((
+                community_links::status.eq("live"),
+                community_links::published_at.eq(chrono::Utc::now().naive_utc()),
+            ))
+            .execute(&mut pool.get().unwrap())
+            .unwrap();
+    }
+
+    fn query(corridor: (Uuid, Uuid), extra: &str) -> String {
+        format!(
+            "from_country_id={}&to_country_id={}{extra}",
+            corridor.0, corridor.1
+        )
+    }
+
+    fn names(list: &Value) -> Vec<&str> {
+        list["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["name"].as_str().unwrap())
+            .collect()
+    }
+
+    #[actix_web::test]
+    #[serial(jwt_env)]
+    async fn test_a_link_is_listed_only_once_published_and_filters_narrow_the_list() {
+        let pool = require_db!();
+        let app = test_app!(pool);
+        let me: TestUser = ts::user(&pool, "user");
+        let corridor = corridor(&pool);
+
+        let mut ids = Vec::new();
+        for extra in [
+            json!({ "name": "Berlin chat", "city": "Berlin" }),
+            json!({ "name": "Hamburg chat", "city": "Hamburg", "topic": "jobs" }),
+            json!({ "name": "Germany bot", "kind": "bot", "url": format!("@c_{}_bot", ts::unique()) }),
+            json!({ "name": "100% sale", "kind": "group", "topic": "buy-sell",
+                    "url": "https://chat.whatsapp.com/".to_string() + &ts::unique() }),
+        ] {
+            let (status, created) = call(
+                &app,
+                Method::POST,
+                "/api/community-link/create",
+                Some(&me.token),
+                Some(body(corridor, extra)),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{created}");
+            assert_eq!(created["status"], "pending");
+            ids.push(created["id"].as_str().unwrap().to_string());
+        }
+
+        let list = async |extra: &str| {
+            let path = format!("/api/community-link/list?{}", query(corridor, extra));
+            let (status, body) = call(&app, Method::GET, &path, None, None).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            body
+        };
+        assert_eq!(list("").await["total"], 0, "pending links are not listed");
+        let (status, _) = call(
+            &app,
+            Method::GET,
+            &format!("/api/community-link/fetch/{}", ids[0]),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        for id in &ids {
+            publish(&pool, id);
+        }
+
+        assert_eq!(list("").await["total"], 4);
+        let berlin = list("&city=berlin&sort=newest").await;
+        assert!(!names(&berlin).contains(&"Hamburg chat"));
+        assert_eq!(berlin["total"], 3, "the city's and the country-wide links");
+        assert_eq!(names(&list("&topic=jobs").await), ["Hamburg chat"]);
+        assert_eq!(names(&list("&kinds=bot").await), ["Germany bot"]);
+        assert_eq!(names(&list("&platforms=whatsapp").await), ["100% sale"]);
+        assert_eq!(names(&list("&q=100%25").await), ["100% sale"]);
+        assert_eq!(list("&q=%25zz").await["total"], 0, "% is literal");
+
+        let (status, facets) = call(
+            &app,
+            Method::GET,
+            &format!("/api/community-link/facets?{}", query(corridor, "")),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(facets["total"], 4);
+        assert_eq!(facets["topics"].as_array().unwrap().len(), 10);
+        assert_eq!(facets["topics"][0]["slug"], "newcomers");
+        assert_eq!(facets["topics"][0]["count"], 2);
+        assert_eq!(facets["cities"].as_array().unwrap().len(), 2);
+
+        let (status, one) = call(
+            &app,
+            Method::GET,
+            &format!("/api/community-link/fetch/{}", ids[0]),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        for private in ["createdBy", "moderationNote", "submitterIsOwner", "status"] {
+            assert!(one.get(private).is_none(), "{private} must not be public");
+        }
+    }
+
+    #[actix_web::test]
+    #[serial(jwt_env)]
+    async fn test_ownership_moderation_fields_and_duplicates() {
+        let pool = require_db!();
+        let app = test_app!(pool);
+        let me = ts::user(&pool, "user");
+        let stranger = ts::user(&pool, "user");
+        let moderator = ts::user(&pool, "moderator");
+        let corridor = corridor(&pool);
+        let url = format!("https://t.me/c_{}", ts::unique());
+
+        let request = body(corridor, json!({ "url": url }));
+        let (status, _) = call(
+            &app,
+            Method::POST,
+            "/api/community-link/create",
+            None,
+            Some(request.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, created) = call(
+            &app,
+            Method::POST,
+            "/api/community-link/create",
+            Some(&me.token),
+            Some(request.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+        let id = created["id"].as_str().unwrap().to_string();
+
+        let (status, error) = call(
+            &app,
+            Method::POST,
+            "/api/community-link/create",
+            Some(&stranger.token),
+            Some(request),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(error["constraint"], "community_links_url_corridor_key");
+        let (status, _) = call(
+            &app,
+            Method::POST,
+            "/api/community-link/create",
+            Some(&me.token),
+            Some(body(corridor, json!({ "topic": "astronomy" }))),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+        publish(&pool, &id);
+        let update = format!("/api/community-link/update/{id}");
+        let (status, _) = call(
+            &app,
+            Method::PUT,
+            &update,
+            Some(&stranger.token),
+            Some(json!({ "name": "Taken over" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, updated) = call(
+            &app,
+            Method::PUT,
+            &update,
+            Some(&me.token),
+            Some(json!({ "name": "Renamed" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{updated}");
+        assert_eq!(updated["status"], "pending");
+
+        let (status, mine) = call(
+            &app,
+            Method::GET,
+            "/api/community-link/mine",
+            Some(&me.token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(mine["total"], 1);
+        assert_eq!(mine["items"][0]["name"], "Renamed");
+
+        let verify = format!("/api/community-link/verify/{id}");
+        let (status, _) = call(
+            &app,
+            Method::PUT,
+            &verify,
+            Some(&me.token),
+            Some(json!({ "verified": true })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, verified) = call(
+            &app,
+            Method::PUT,
+            &verify,
+            Some(&moderator.token),
+            Some(json!({ "verified": true })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(verified["verified"], true);
+
+        let delete = format!("/api/community-link/delete/{id}");
+        let (status, _) = call(&app, Method::DELETE, &delete, Some(&stranger.token), None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = call(&app, Method::DELETE, &delete, Some(&me.token), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = call(&app, Method::DELETE, &delete, Some(&me.token), None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+}
