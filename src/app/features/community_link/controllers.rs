@@ -319,13 +319,21 @@ pub async fn verify_link(
 /// DB-backed HTTP tests (skipped without TEST_DATABASE_URL, see test_support).
 #[cfg(test)]
 mod http_tests {
+    use crate::app::features::community_link::entities::{NewCommunityLink, SubmissionQuota};
+    use crate::app::features::community_link::presenters::CommunityLinkPresenterImpl;
     use crate::app::features::community_link::repositories::{
         CommunityLinkRepository, CommunityLinkRepositoryImpl,
     };
+    use crate::app::features::community_link::usecases::{
+        CommunityLinkUsecase, UpdateLinkUsecaseInput,
+    };
+    use crate::app::features::moderation::repositories::ModerationRepositoryImpl;
     use crate::data::schema::community_links;
+    use crate::error::AppError;
     use crate::test_support::{self as ts, TestUser, call, require_db, test_app};
     use crate::utils::cache::{CacheService, NoOpCacheService, TypedCache};
     use crate::utils::db::DbPool;
+    use crate::utils::telegram::{TelegramFuture, TelegramLookup, TelegramPage};
     use actix_web::http::{Method, StatusCode};
     use diesel::prelude::*;
     use serde_json::{Value, json};
@@ -484,10 +492,7 @@ mod http_tests {
         .await;
         assert_eq!(status, StatusCode::OK, "{created}");
         let id: Uuid = created["id"].as_str().unwrap().parse().unwrap();
-        let repo = CommunityLinkRepositoryImpl::new(
-            pool.clone(),
-            TypedCache::new(Arc::new(NoOpCacheService) as Arc<dyn CacheService>),
-        );
+        let repo = repository(&pool);
         let now = chrono::Utc::now().naive_utc();
         let due = |before| {
             repo.list_telegram_due(before)
@@ -499,7 +504,11 @@ mod http_tests {
         assert!(!due(now), "a pending link is not refreshed");
         publish(&pool, &id.to_string());
         assert!(due(now), "never read");
-        repo.store_members_count(id, Some(7), now).unwrap();
+        let url_key = repo.fetch(id).unwrap().url_key;
+        assert!(
+            repo.store_members_count(id, &url_key, Some(7), now)
+                .unwrap()
+        );
         assert!(!due(now - chrono::Duration::hours(1)), "read just now");
         assert!(due(now + chrono::Duration::hours(1)));
 
@@ -519,6 +528,155 @@ mod http_tests {
             .unwrap();
         assert_eq!(count, Some(7));
         assert!(updated_at < now, "a refresh is not an edit");
+    }
+
+    fn repository(pool: &DbPool) -> CommunityLinkRepositoryImpl {
+        CommunityLinkRepositoryImpl::new(
+            pool.clone(),
+            TypedCache::new(Arc::new(NoOpCacheService) as Arc<dyn CacheService>),
+        )
+    }
+
+    fn record(corridor: (Uuid, Uuid), author: Uuid) -> NewCommunityLink {
+        let name = format!("c_{}", ts::unique());
+        NewCommunityLink {
+            from_country_id: corridor.0,
+            to_country_id: corridor.1,
+            platform: "telegram".to_string(),
+            kind: "chat".to_string(),
+            url: format!("https://t.me/{name}"),
+            url_key: format!("telegram:{name}"),
+            handle: None,
+            name,
+            description: None,
+            topic: "newcomers".to_string(),
+            city: None,
+            languages: vec![],
+            members_count: None,
+            metadata_refreshed_at: None,
+            submitter_is_owner: false,
+            status: "pending".to_string(),
+            created_by: author,
+        }
+    }
+
+    #[actix_web::test]
+    #[serial(jwt_env)]
+    async fn test_parallel_submissions_cannot_pass_the_quota_and_deleting_refunds_nothing() {
+        let pool = require_db!();
+        let _app = test_app!(pool);
+        let me = ts::user(&pool, "user");
+        let corridor = corridor(&pool);
+        let quota = SubmissionQuota {
+            max_pending: 2,
+            max_per_day: 3,
+        };
+
+        let attempts: Vec<_> = (0..6)
+            .map(|_| {
+                let (repo, record) = (repository(&pool), record(corridor, me.id));
+                std::thread::spawn(move || repo.create(record, json!({}), Some(quota)))
+            })
+            .collect();
+        let results: Vec<_> = attempts.into_iter().map(|t| t.join().unwrap()).collect();
+        let created: Vec<_> = results.iter().filter_map(|r| r.as_ref().ok()).collect();
+        assert_eq!(created.len(), 2, "no more than may wait");
+        assert!(
+            results
+                .iter()
+                .filter_map(|r| r.as_ref().err())
+                .all(|e| matches!(e, AppError::TooManyRequests(_)))
+        );
+
+        // Deleted links free the waiting places but not the day's count.
+        let repo = repository(&pool);
+        for link in created {
+            repo.delete(link.id).unwrap();
+        }
+        let since = chrono::Utc::now().naive_utc() - chrono::Duration::hours(1);
+        assert_eq!(repo.count_pending_created_by(me.id).unwrap(), 0);
+        assert_eq!(repo.count_created_since(me.id, since).unwrap(), 2);
+        let third = repo
+            .create(record(corridor, me.id), json!({}), Some(quota))
+            .unwrap();
+        repo.delete(third.id).unwrap();
+        assert!(matches!(
+            repo.create(record(corridor, me.id), json!({}), Some(quota)),
+            Err(AppError::TooManyRequests(_))
+        ));
+        assert!(
+            repo.create(record(corridor, me.id), json!({}), None)
+                .is_ok(),
+            "moderators have no quota"
+        );
+    }
+
+    /// Approves the link while its owner's new address is still being read.
+    struct ApprovesMeanwhile(DbPool, Uuid);
+
+    impl TelegramLookup for ApprovesMeanwhile {
+        fn lookup<'a>(&'a self, _url: &'a str) -> TelegramFuture<'a> {
+            Box::pin(async move {
+                diesel::update(community_links::table.find(self.1))
+                    .set((
+                        community_links::status.eq("live"),
+                        community_links::updated_at.eq(chrono::Utc::now().naive_utc()),
+                    ))
+                    .execute(&mut self.0.get().unwrap())
+                    .unwrap();
+                Ok(TelegramPage::Unknown)
+            })
+        }
+    }
+
+    #[actix_web::test]
+    #[serial(jwt_env)]
+    async fn test_nothing_is_written_over_a_link_that_changed_meanwhile() {
+        let pool = require_db!();
+        let _app = test_app!(pool);
+        let me = ts::user(&pool, "user");
+        let repo = repository(&pool);
+        let link = repo
+            .create(record(corridor(&pool), me.id), json!({}), None)
+            .unwrap();
+        let usecase = CommunityLinkUsecase::new(
+            Arc::new(repository(&pool)),
+            Arc::new(CommunityLinkPresenterImpl::new()),
+            Arc::new(ModerationRepositoryImpl::new(
+                pool.clone(),
+                TypedCache::new(Arc::new(NoOpCacheService) as Arc<dyn CacheService>),
+            )),
+            Arc::new(ApprovesMeanwhile(pool.clone(), link.id)),
+        );
+
+        let result = usecase
+            .update_link(
+                link.id,
+                me.id,
+                UpdateLinkUsecaseInput {
+                    url: Some(format!("@c_{}", ts::unique())),
+                    ..Default::default()
+                },
+            )
+            .await;
+
+        assert!(matches!(result, Err(AppError::UnprocessableEntity(_))));
+        let stored = repo.fetch(link.id).unwrap();
+        assert_eq!(stored.url_key, link.url_key, "the unreviewed address");
+        assert_eq!(stored.status, "live");
+
+        // The mark and the refreshed count belong to the community, too.
+        assert!(repo.set_verified(link.id, "telegram:other", true).is_err());
+        assert!(
+            !repo
+                .store_members_count(link.id, "telegram:other", Some(5), stored.updated_at)
+                .unwrap()
+        );
+        assert!(
+            repo.set_verified(link.id, &link.url_key, true)
+                .unwrap()
+                .verified
+        );
     }
 
     #[actix_web::test]

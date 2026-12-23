@@ -429,8 +429,9 @@ GET    /api/community-link/mine              # auth; own links in every status, 
 #   description?, city?, languages?, submitter_is_owner? }. Waits for moderation.
 #   Only https links of t.me, chat.whatsapp.com, whatsapp.com/channel, wa.me (bots),
 #   facebook.com and invite.viber.com; a corridor lists a community once
-#   (422, constraint community_links_url_corridor_key). Quota: 10 waiting, 20 a day
-#   (moderators exempt); rate limit shared with organisation/create.
+#   (422, constraint community_links_url_corridor_key). Quota: 10 waiting, 20 a day,
+#   deleted ones included (moderators exempt); rate limit shared with organisation/create.
+#   An edit of a link that changed meanwhile is a 422: reload and try again.
 POST   /api/community-link/create
 # auth; { url }. What the link is: platform, stored url, handle, possible kinds and — for
 # Telegram, read from the public t.me page — name, description and member count.

@@ -1,7 +1,7 @@
 use super::{
     entities::{
         CommunityLink, LinkFilters, LinkKind, LinkPlatform, LinkPreview, LinkSort, LinkStatus,
-        NewCommunityLink, UpdateCommunityLink,
+        NewCommunityLink, SubmissionQuota, UpdateCommunityLink,
     },
     presenters::CommunityLinkPresenter,
     repositories::CommunityLinkRepository,
@@ -20,10 +20,11 @@ use serde_json::json;
 use std::{sync::Arc, time::Duration};
 use uuid::Uuid;
 
-/// Non-moderators may have at most this many links waiting for moderation.
-const MAX_PENDING_PER_USER: i64 = 10;
-/// …and submit at most this many in a rolling 24 hours.
-const MAX_SUBMISSIONS_PER_DAY: i64 = 20;
+/// What a user who is not a moderator may have waiting and submit in a day.
+const QUOTA: SubmissionQuota = SubmissionQuota {
+    max_pending: 10,
+    max_per_day: 20,
+};
 /// Failed reads in a row after which a refresh pass gives up: t.me is down or
 /// refusing.
 const MAX_FAILURES_IN_A_ROW: usize = 5;
@@ -229,13 +230,22 @@ impl CommunityLinkUsecase {
             let now = chrono::Utc::now().naive_utc();
             match page {
                 TelegramPage::Community(community) => {
-                    self.link_repo
-                        .store_members_count(link.id, community.members, now)?;
+                    self.link_repo.store_members_count(
+                        link.id,
+                        &link.url_key,
+                        community.members,
+                        now,
+                    )?;
                     summary.read += 1;
                 }
                 TelegramPage::NotFound | TelegramPage::PersonalAccount => {
-                    self.link_repo.store_members_count(link.id, None, now)?;
-                    self.link_repo.report_once(link.id, GONE_REASON)?;
+                    // Not reported if its address was changed while being read.
+                    if self
+                        .link_repo
+                        .store_members_count(link.id, &link.url_key, None, now)?
+                    {
+                        self.link_repo.report_once(link.id, GONE_REASON)?;
+                    }
                     summary.gone += 1;
                 }
                 TelegramPage::Unknown => summary.unread += 1,
@@ -355,32 +365,21 @@ impl CommunityLinkUsecase {
         Ok(self.link_presenter.to_own_multi_json(links))
     }
 
-    fn ensure_submission_quota(&self, user_id: Uuid) -> Result<(), AppError> {
+    /// The quota that applies to `user_id` (none for moderators), after an
+    /// early check that saves the outgoing request of a submission that cannot
+    /// fit. The binding check is the one `create` makes.
+    fn ensure_submission_quota(&self, user_id: Uuid) -> Result<Option<SubmissionQuota>, AppError> {
         if self.link_repo.fetch_user_role(user_id)?.is_moderator() {
-            return Ok(());
-        }
-
-        let pending = self.link_repo.count_pending_created_by(user_id)?;
-        if pending >= MAX_PENDING_PER_USER {
-            return Err(AppError::TooManyRequests(json!({
-                "error": format!(
-                    "You already have {pending} links waiting for moderation; \
-                     please wait until they are reviewed"
-                )
-            })));
+            return Ok(None);
         }
 
         let since = chrono::Utc::now().naive_utc() - chrono::Duration::hours(24);
-        if self.link_repo.count_created_since(user_id, since)? >= MAX_SUBMISSIONS_PER_DAY {
-            return Err(AppError::TooManyRequests(json!({
-                "error": format!(
-                    "You can submit at most {MAX_SUBMISSIONS_PER_DAY} links per day; \
-                     please try again tomorrow"
-                )
-            })));
-        }
+        QUOTA.check(
+            self.link_repo.count_pending_created_by(user_id)?,
+            self.link_repo.count_created_since(user_id, since)?,
+        )?;
 
-        Ok(())
+        Ok(Some(QUOTA))
     }
 
     /// A new link waits for moderation before anyone else sees it.
@@ -403,51 +402,52 @@ impl CommunityLinkUsecase {
         }
         let kind = LinkKind::try_from(input.kind.as_str())?;
         let parsed = parse_link(&input.url)?;
-        self.ensure_submission_quota(input.caller_user_id)?;
+        let quota = self.ensure_submission_quota(input.caller_user_id)?;
         let parsed_is_number = parsed.url_key.starts_with("whatsapp:+");
         // After the quota, so it also bounds the outgoing requests.
         let community = self.look_up(&parsed).await?;
         ensure_kind_matches(&parsed, community.as_ref(), kind)?;
         let members_count = community.as_ref().and_then(|c| c.members);
 
-        let link = self.link_repo.create(NewCommunityLink {
-            from_country_id: input.from_country_id,
-            to_country_id: input.to_country_id,
-            platform: parsed.platform.as_str().to_string(),
-            kind: kind.as_str().to_string(),
-            url: parsed.url,
-            url_key: parsed.url_key,
-            handle: parsed.handle,
-            name,
-            description: non_blank(input.description.as_deref()),
-            topic: input.topic,
-            city: non_blank(input.city.as_deref()),
-            languages: input.languages,
-            members_count,
-            metadata_refreshed_at: community.map(|_| chrono::Utc::now().naive_utc()),
-            submitter_is_owner: input.submitter_is_owner,
-            status: LinkStatus::Pending.as_str().to_string(),
-            created_by: input.caller_user_id,
-        })?;
-
         let live_links = self
             .link_repo
             .count_live_created_by(input.caller_user_id)
             .unwrap_or(0);
-        self.record_submitted(
-            link.id,
-            json!({
-                "ownerClaimed": link.submitter_is_owner,
-                // A wa.me bot publishes a phone number: check it is not a person's.
-                "phoneNumber": parsed_is_number,
-                "listedElsewhere": self
-                    .link_repo
-                    .is_listed_elsewhere(&link.url_key, link.id)
-                    .unwrap_or(false),
-                "creatorLiveLinks": live_links,
-                "trustedVolunteer": live_links >= TRUSTED_LIVE_LINKS,
-            }),
-        );
+        let flags = json!({
+            "ownerClaimed": input.submitter_is_owner,
+            // A wa.me bot publishes a phone number: check it is not a person's.
+            "phoneNumber": parsed_is_number,
+            "listedElsewhere": self
+                .link_repo
+                .is_listed_elsewhere(&parsed.url_key)
+                .unwrap_or(false),
+            "creatorLiveLinks": live_links,
+            "trustedVolunteer": live_links >= TRUSTED_LIVE_LINKS,
+        });
+
+        let link = self.link_repo.create(
+            NewCommunityLink {
+                from_country_id: input.from_country_id,
+                to_country_id: input.to_country_id,
+                platform: parsed.platform.as_str().to_string(),
+                kind: kind.as_str().to_string(),
+                url: parsed.url,
+                url_key: parsed.url_key,
+                handle: parsed.handle,
+                name,
+                description: non_blank(input.description.as_deref()),
+                topic: input.topic,
+                city: non_blank(input.city.as_deref()),
+                languages: input.languages,
+                members_count,
+                metadata_refreshed_at: community.map(|_| chrono::Utc::now().naive_utc()),
+                submitter_is_owner: input.submitter_is_owner,
+                status: LinkStatus::Pending.as_str().to_string(),
+                created_by: input.caller_user_id,
+            },
+            flags,
+            quota,
+        )?;
 
         Ok(self.link_presenter.to_own_json(link))
     }
@@ -505,22 +505,22 @@ impl CommunityLinkUsecase {
         if input.url.is_some() || input.kind.is_some() {
             let parsed = parse_link(input.url.as_deref().unwrap_or(&existing.url))?;
             let kind = LinkKind::try_from(input.kind.as_deref().unwrap_or(&existing.kind))?;
-            // An unchanged link keeps the kind it was accepted with.
+            // An unchanged link keeps the kind it was accepted with; anything
+            // else is checked against what the platform says.
             let same_link = parsed.url_key == existing.url_key;
-            if same_link && kind.as_str() != existing.kind {
-                ensure_kind_matches(&parsed, None, kind)?;
-            }
-            changes.kind = Some(kind.as_str().to_string());
-
-            // Another community: nothing confirmed about the old one carries over.
-            if !same_link {
+            if !same_link || kind.as_str() != existing.kind {
                 let community = self.look_up(&parsed).await?;
                 ensure_kind_matches(&parsed, community.as_ref(), kind)?;
-                changes.verified = Some(false);
-                changes.members_count = Some(community.as_ref().and_then(|c| c.members));
-                changes.metadata_refreshed_at =
-                    Some(community.map(|_| chrono::Utc::now().naive_utc()));
+                // Another community: nothing confirmed about the old one
+                // carries over.
+                if !same_link {
+                    changes.verified = Some(false);
+                    changes.members_count = Some(community.as_ref().and_then(|c| c.members));
+                    changes.metadata_refreshed_at =
+                        Some(community.map(|_| chrono::Utc::now().naive_utc()));
+                }
             }
+            changes.kind = Some(kind.as_str().to_string());
             changes.platform = Some(parsed.platform.as_str().to_string());
             changes.url = Some(parsed.url);
             changes.url_key = Some(parsed.url_key);
@@ -541,7 +541,7 @@ impl CommunityLinkUsecase {
             }
         }
 
-        let link = self.link_repo.update(id, changes)?;
+        let link = self.link_repo.update(id, changes, existing.updated_at)?;
         if let Some(flags) = resubmitted {
             self.record_submitted(id, flags);
         }
@@ -578,13 +578,9 @@ impl CommunityLinkUsecase {
             })));
         }
 
-        let link = self.link_repo.update(
-            id,
-            UpdateCommunityLink {
-                verified: Some(verified),
-                ..Default::default()
-            },
-        )?;
+        let link = self
+            .link_repo
+            .set_verified(id, &existing.url_key, verified)?;
 
         Ok(self.link_presenter.to_own_json(link))
     }
@@ -609,6 +605,9 @@ mod tests {
         pending: i64,
         today: i64,
         created: Mutex<Vec<NewCommunityLink>>,
+        /// The `submitted` flags and quota each `create` got.
+        submissions: Mutex<Vec<(serde_json::Value, Option<SubmissionQuota>)>>,
+        verified: Mutex<Vec<(String, bool)>>,
         updated: Mutex<Vec<UpdateCommunityLink>>,
         deleted: Mutex<Vec<Uuid>>,
         /// What `list_telegram_due` answers.
@@ -670,8 +669,14 @@ mod tests {
             Ok(vec![])
         }
 
-        fn create(&self, record: NewCommunityLink) -> Result<CommunityLink, AppError> {
+        fn create(
+            &self,
+            record: NewCommunityLink,
+            flags: serde_json::Value,
+            quota: Option<SubmissionQuota>,
+        ) -> Result<CommunityLink, AppError> {
             self.created.lock().unwrap().push(record.clone());
+            self.submissions.lock().unwrap().push((flags, quota));
             Ok(link(record.created_by, &record.status))
         }
 
@@ -679,9 +684,23 @@ mod tests {
             &self,
             _id: Uuid,
             changes: UpdateCommunityLink,
+            _unchanged_since: NaiveDateTime,
         ) -> Result<CommunityLink, AppError> {
             self.updated.lock().unwrap().push(changes);
             self.fetch(_id)
+        }
+
+        fn set_verified(
+            &self,
+            id: Uuid,
+            url_key: &str,
+            verified: bool,
+        ) -> Result<CommunityLink, AppError> {
+            self.verified
+                .lock()
+                .unwrap()
+                .push((url_key.to_string(), verified));
+            self.fetch(id)
         }
 
         fn delete(&self, id: Uuid) -> Result<(), AppError> {
@@ -693,7 +712,7 @@ mod tests {
             Ok(0)
         }
 
-        fn is_listed_elsewhere(&self, _url_key: &str, _id: Uuid) -> Result<bool, AppError> {
+        fn is_listed_elsewhere(&self, _url_key: &str) -> Result<bool, AppError> {
             Ok(false)
         }
 
@@ -719,11 +738,12 @@ mod tests {
         fn store_members_count(
             &self,
             id: Uuid,
+            _url_key: &str,
             members_count: Option<i64>,
             _read_at: NaiveDateTime,
-        ) -> Result<(), AppError> {
+        ) -> Result<bool, AppError> {
             self.counts.lock().unwrap().push((id, members_count));
-            Ok(())
+            Ok(true)
         }
 
         fn report_once(&self, id: Uuid, _reason: &str) -> Result<(), AppError> {
@@ -858,7 +878,7 @@ mod tests {
     #[actix_web::test]
     async fn test_the_queue_is_told_about_submissions_and_resubmissions() {
         let owner = Uuid::new_v4();
-        let (usecase, _, moderation) = usecase_with_events(StubRepo {
+        let (usecase, repo, moderation) = usecase_with_events(StubRepo {
             existing: Some(link(owner, "live")),
             ..Default::default()
         });
@@ -872,10 +892,14 @@ mod tests {
             .await
             .unwrap();
 
-        let events = moderation.submitted.lock().unwrap();
-        assert_eq!(events[0]["phoneNumber"], true);
-        assert_eq!(events[0]["trustedVolunteer"], false);
-        assert_eq!(events[1], json!({ "editedAfterApproval": true }));
+        let submissions = repo.submissions.lock().unwrap();
+        assert_eq!(submissions[0].0["phoneNumber"], true);
+        assert_eq!(submissions[0].0["trustedVolunteer"], false);
+        assert_eq!(submissions[0].1, Some(QUOTA), "checked again on insert");
+        assert_eq!(
+            *moderation.submitted.lock().unwrap(),
+            [json!({ "editedAfterApproval": true })]
+        );
     }
 
     #[actix_web::test]
@@ -908,7 +932,7 @@ mod tests {
 
     #[actix_web::test]
     async fn test_quota_applies_to_users_but_not_moderators() {
-        for (pending, today) in [(MAX_PENDING_PER_USER, 0), (0, MAX_SUBMISSIONS_PER_DAY)] {
+        for (pending, today) in [(QUOTA.max_pending, 0), (0, QUOTA.max_per_day)] {
             let (users, repo) = usecase(StubRepo {
                 pending,
                 today,
@@ -1303,5 +1327,57 @@ mod tests {
 
         assert_eq!(summary.unread, MAX_FAILURES_IN_A_ROW + 2);
         assert!(repo.counts.lock().unwrap().is_empty());
+    }
+
+    #[actix_web::test]
+    async fn test_changing_the_kind_asks_telegram_again() {
+        let owner = Uuid::new_v4();
+        let mut channel = link(owner, "pending");
+        channel.kind = "channel".to_string();
+        let repo = Arc::new(StubRepo {
+            existing: Some(channel),
+            ..Default::default()
+        });
+        let usecase = CommunityLinkUsecase::new(
+            repo.clone(),
+            Arc::new(CommunityLinkPresenterImpl::new()),
+            Arc::new(StubModeration::default()),
+            Arc::new(StubTelegram(Some(TelegramPage::Community(
+                TelegramCommunity {
+                    kind: TelegramCommunityKind::Channel,
+                    name: "n".to_string(),
+                    description: None,
+                    members: None,
+                },
+            )))),
+        );
+        let change = UpdateLinkUsecaseInput {
+            kind: Some("group".to_string()),
+            ..Default::default()
+        };
+
+        assert!(matches!(
+            usecase.update_link(Uuid::new_v4(), owner, change).await,
+            Err(AppError::UnprocessableEntity(_))
+        ));
+        assert!(repo.updated.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_the_mark_is_set_on_the_community_the_moderator_saw() {
+        let (usecase, repo) = usecase(StubRepo {
+            role: Some(UserRole::Moderator),
+            existing: Some(link(Uuid::new_v4(), "live")),
+            ..Default::default()
+        });
+
+        usecase
+            .set_verified(Uuid::new_v4(), Uuid::new_v4(), true)
+            .unwrap();
+
+        assert_eq!(
+            *repo.verified.lock().unwrap(),
+            [("telegram:berlin_chat".to_string(), true)]
+        );
     }
 }

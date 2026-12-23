@@ -1,11 +1,11 @@
 use super::entities::{
     CityCount, CommunityLink, LinkFacets, LinkFilters, LinkPlatform, LinkSort, LinkStatus,
-    LinkTopic, NewCommunityLink, TopicCount, UpdateCommunityLink,
+    LinkTopic, NewCommunityLink, SubmissionQuota, TopicCount, UpdateCommunityLink,
 };
 use crate::app::features::moderation::entities::TargetKind;
 use crate::app::features::saved::entities::SavedKind;
 use crate::app::features::user::entities::{User, UserRole};
-use crate::data::schema::{community_links, link_topics, reports, saved_items};
+use crate::data::schema::{community_links, link_topics, moderation_events, reports, saved_items};
 use crate::{
     error::AppError,
     utils::{
@@ -16,6 +16,8 @@ use crate::{
 use chrono::NaiveDateTime;
 use diesel::dsl::count_star;
 use diesel::prelude::*;
+use diesel::sql_types::Text;
+use serde_json::json;
 use std::{
     collections::HashMap,
     collections::hash_map::DefaultHasher,
@@ -43,20 +45,46 @@ pub trait CommunityLinkRepository: Send + Sync + 'static {
         offset: i64,
     ) -> Result<Vec<CommunityLink>, AppError>;
 
-    fn create(&self, record: NewCommunityLink) -> Result<CommunityLink, AppError>;
+    /// Inserts the link and its `submitted` moderation event together. With a
+    /// `quota`, the author's ceilings are checked under a per-user lock in the
+    /// same transaction, so parallel submissions cannot pass on one count.
+    fn create(
+        &self,
+        record: NewCommunityLink,
+        flags: serde_json::Value,
+        quota: Option<SubmissionQuota>,
+    ) -> Result<CommunityLink, AppError>;
 
-    fn update(&self, id: Uuid, changes: UpdateCommunityLink) -> Result<CommunityLink, AppError>;
+    /// Writes `changes` only if the link is still as it was at
+    /// `unchanged_since` (its `updated_at`): they were decided from that
+    /// version, and a moderator may have acted while they were prepared.
+    fn update(
+        &self,
+        id: Uuid,
+        changes: UpdateCommunityLink,
+        unchanged_since: NaiveDateTime,
+    ) -> Result<CommunityLink, AppError>;
+
+    /// Sets the owner-confirmed mark of the community `url_key`, not of
+    /// whatever the link points at by now.
+    fn set_verified(
+        &self,
+        id: Uuid,
+        url_key: &str,
+        verified: bool,
+    ) -> Result<CommunityLink, AppError>;
 
     /// Also removes the bookmarks and reports that point at the link.
     fn delete(&self, id: Uuid) -> Result<(), AppError>;
 
     fn count_live_created_by(&self, user_id: Uuid) -> Result<i64, AppError>;
 
-    /// Whether another corridor already publishes this community.
-    fn is_listed_elsewhere(&self, url_key: &str, id: Uuid) -> Result<bool, AppError>;
+    /// Whether a corridor already publishes this community.
+    fn is_listed_elsewhere(&self, url_key: &str) -> Result<bool, AppError>;
 
     fn count_pending_created_by(&self, user_id: Uuid) -> Result<i64, AppError>;
 
+    /// Submissions since `since`; deleting a link does not take one back.
     fn count_created_since(&self, user_id: Uuid, since: NaiveDateTime) -> Result<i64, AppError>;
 
     /// Published Telegram links whose page was last read before `read_before`
@@ -64,14 +92,16 @@ pub trait CommunityLinkRepository: Send + Sync + 'static {
     fn list_telegram_due(&self, read_before: NaiveDateTime)
     -> Result<Vec<CommunityLink>, AppError>;
 
-    /// What the platform's page said at `read_at`. Not an edit: status and
-    /// `updated_at` stay as they are.
+    /// What the page of `url_key` said at `read_at`. Not an edit: status and
+    /// `updated_at` stay as they are. `false` when the link points elsewhere
+    /// by now.
     fn store_members_count(
         &self,
         id: Uuid,
+        url_key: &str,
         members_count: Option<i64>,
         read_at: NaiveDateTime,
-    ) -> Result<(), AppError>;
+    ) -> Result<bool, AppError>;
 
     /// Files a report with no reporter, so moderators see the link; once per
     /// link and `reason`, whatever became of the earlier one.
@@ -99,6 +129,40 @@ impl CommunityLinkRepositoryImpl {
             .cache_service
             .invalidate_pattern(&CacheKeys::community_link_pattern());
     }
+}
+
+/// Start of the rolling day the submission quota counts.
+fn last_day() -> NaiveDateTime {
+    chrono::Utc::now().naive_utc() - chrono::Duration::hours(24)
+}
+
+fn changed_meanwhile() -> AppError {
+    AppError::UnprocessableEntity(
+        json!({ "error": "The link changed meanwhile; reload it and try again" }),
+    )
+}
+
+fn count_pending(conn: &mut PgConnection, user_id: Uuid) -> Result<i64, AppError> {
+    Ok(community_links::table
+        .filter(community_links::created_by.eq(user_id))
+        .filter(community_links::status.eq(LinkStatus::Pending.as_str()))
+        .count()
+        .get_result(conn)?)
+}
+
+/// Counted from the `submitted` events, which outlive a deleted link.
+fn count_submissions(
+    conn: &mut PgConnection,
+    user_id: Uuid,
+    since: NaiveDateTime,
+) -> Result<i64, AppError> {
+    Ok(moderation_events::table
+        .filter(moderation_events::target_kind.eq(TargetKind::Link.as_str()))
+        .filter(moderation_events::action.eq("submitted"))
+        .filter(moderation_events::created_at.ge(since))
+        .filter(moderation_events::flags.contains(json!({ "submitter": user_id })))
+        .count()
+        .get_result(conn)?)
 }
 
 /// `text` taken literally inside a `LIKE` pattern.
@@ -274,21 +338,84 @@ impl CommunityLinkRepository for CommunityLinkRepositoryImpl {
             .load::<CommunityLink>(conn)?)
     }
 
-    fn create(&self, record: NewCommunityLink) -> Result<CommunityLink, AppError> {
+    fn create(
+        &self,
+        record: NewCommunityLink,
+        mut flags: serde_json::Value,
+        quota: Option<SubmissionQuota>,
+    ) -> Result<CommunityLink, AppError> {
         let conn = &mut self.pool.get()?;
-        let link = diesel::insert_into(community_links::table)
-            .values(&record)
-            .get_result::<CommunityLink>(conn)?;
+        let author = record.created_by;
+        // Whose submission this was, for the daily count.
+        flags["submitter"] = json!(author);
+
+        let link = conn.transaction::<CommunityLink, AppError, _>(|conn| {
+            if let Some(quota) = quota {
+                // Held until commit: the author's other submissions wait here
+                // and then count this one.
+                diesel::sql_query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+                    .bind::<Text, _>(author.to_string())
+                    .execute(conn)?;
+                quota.check(
+                    count_pending(conn, author)?,
+                    count_submissions(conn, author, last_day())?,
+                )?;
+            }
+            let link = diesel::insert_into(community_links::table)
+                .values(&record)
+                .get_result::<CommunityLink>(conn)?;
+            diesel::insert_into(moderation_events::table)
+                .values((
+                    moderation_events::target_kind.eq(TargetKind::Link.as_str()),
+                    moderation_events::target_id.eq(link.id),
+                    moderation_events::action.eq("submitted"),
+                    moderation_events::flags.eq(&flags),
+                ))
+                .execute(conn)?;
+            Ok(link)
+        })?;
         self.invalidate();
 
         Ok(link)
     }
 
-    fn update(&self, id: Uuid, changes: UpdateCommunityLink) -> Result<CommunityLink, AppError> {
+    fn update(
+        &self,
+        id: Uuid,
+        changes: UpdateCommunityLink,
+        unchanged_since: NaiveDateTime,
+    ) -> Result<CommunityLink, AppError> {
         let conn = &mut self.pool.get()?;
-        let link = diesel::update(community_links::table.find(id))
-            .set(&changes)
-            .get_result::<CommunityLink>(conn)?;
+        let link = diesel::update(
+            community_links::table
+                .find(id)
+                .filter(community_links::updated_at.eq(unchanged_since)),
+        )
+        .set(&changes)
+        .get_result::<CommunityLink>(conn)
+        .optional()?
+        .ok_or_else(changed_meanwhile)?;
+        self.invalidate();
+
+        Ok(link)
+    }
+
+    fn set_verified(
+        &self,
+        id: Uuid,
+        url_key: &str,
+        verified: bool,
+    ) -> Result<CommunityLink, AppError> {
+        let conn = &mut self.pool.get()?;
+        let link = diesel::update(
+            community_links::table
+                .find(id)
+                .filter(community_links::url_key.eq(url_key)),
+        )
+        .set(community_links::verified.eq(verified))
+        .get_result::<CommunityLink>(conn)
+        .optional()?
+        .ok_or_else(changed_meanwhile)?;
         self.invalidate();
 
         Ok(link)
@@ -328,13 +455,12 @@ impl CommunityLinkRepository for CommunityLinkRepositoryImpl {
             .get_result(conn)?)
     }
 
-    fn is_listed_elsewhere(&self, url_key: &str, id: Uuid) -> Result<bool, AppError> {
+    fn is_listed_elsewhere(&self, url_key: &str) -> Result<bool, AppError> {
         let conn = &mut self.pool.get()?;
 
         Ok(diesel::select(diesel::dsl::exists(
             community_links::table
                 .filter(community_links::url_key.eq(url_key))
-                .filter(community_links::id.ne(id))
                 .filter(community_links::status.eq(LinkStatus::Live.as_str())),
         ))
         .get_result(conn)?)
@@ -343,21 +469,13 @@ impl CommunityLinkRepository for CommunityLinkRepositoryImpl {
     fn count_pending_created_by(&self, user_id: Uuid) -> Result<i64, AppError> {
         let conn = &mut self.pool.get()?;
 
-        Ok(community_links::table
-            .filter(community_links::created_by.eq(user_id))
-            .filter(community_links::status.eq(LinkStatus::Pending.as_str()))
-            .count()
-            .get_result(conn)?)
+        count_pending(conn, user_id)
     }
 
     fn count_created_since(&self, user_id: Uuid, since: NaiveDateTime) -> Result<i64, AppError> {
         let conn = &mut self.pool.get()?;
 
-        Ok(community_links::table
-            .filter(community_links::created_by.eq(user_id))
-            .filter(community_links::created_at.ge(since))
-            .count()
-            .get_result(conn)?)
+        count_submissions(conn, user_id, since)
     }
 
     fn list_telegram_due(
@@ -384,19 +502,24 @@ impl CommunityLinkRepository for CommunityLinkRepositoryImpl {
     fn store_members_count(
         &self,
         id: Uuid,
+        url_key: &str,
         members_count: Option<i64>,
         read_at: NaiveDateTime,
-    ) -> Result<(), AppError> {
+    ) -> Result<bool, AppError> {
         let conn = &mut self.pool.get()?;
-        diesel::update(community_links::table.find(id))
-            .set((
-                community_links::members_count.eq(members_count),
-                community_links::metadata_refreshed_at.eq(read_at),
-            ))
-            .execute(conn)?;
+        let stored = diesel::update(
+            community_links::table
+                .find(id)
+                .filter(community_links::url_key.eq(url_key)),
+        )
+        .set((
+            community_links::members_count.eq(members_count),
+            community_links::metadata_refreshed_at.eq(read_at),
+        ))
+        .execute(conn)?;
         self.invalidate();
 
-        Ok(())
+        Ok(stored > 0)
     }
 
     fn report_once(&self, id: Uuid, reason: &str) -> Result<(), AppError> {

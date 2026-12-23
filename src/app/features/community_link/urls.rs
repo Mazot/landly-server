@@ -260,7 +260,11 @@ mod tests {
     use super::*;
 
     fn parsed(input: &str) -> ParsedLink {
-        parse_link(input).unwrap_or_else(|_| panic!("{input} should parse"))
+        // Nothing of the input in the message (CodeQL reads "username" as secret).
+        let Ok(link) = parse_link(input) else {
+            panic!("a supported link should parse")
+        };
+        link
     }
 
     #[test]

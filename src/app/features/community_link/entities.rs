@@ -96,6 +96,39 @@ impl LinkStatus {
     }
 }
 
+/// Ceilings on the submissions of one user who is not a moderator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubmissionQuota {
+    /// Links waiting for moderation.
+    pub max_pending: i64,
+    /// Submissions in a rolling 24 hours, deleted ones included.
+    pub max_per_day: i64,
+}
+
+impl SubmissionQuota {
+    /// Whether one more submission fits.
+    pub fn check(&self, pending: i64, today: i64) -> Result<(), AppError> {
+        if pending >= self.max_pending {
+            return Err(AppError::TooManyRequests(json!({
+                "error": format!(
+                    "You already have {pending} links waiting for moderation; \
+                     please wait until they are reviewed"
+                )
+            })));
+        }
+        if today >= self.max_per_day {
+            return Err(AppError::TooManyRequests(json!({
+                "error": format!(
+                    "You can submit at most {} links per day; please try again tomorrow",
+                    self.max_per_day
+                )
+            })));
+        }
+
+        Ok(())
+    }
+}
+
 /// What is known about a link before it is submitted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinkPreview {
